@@ -3,6 +3,7 @@
 from datetime import date
 
 from app.utils.parsers import (
+    extract_email_context,
     extract_store_header,
     parse_currency,
     parse_duration,
@@ -52,3 +53,20 @@ def test_extract_store_header():
 def test_parse_int_and_percent():
     assert parse_int("1,301") == 1301
     assert parse_percent("20.53%") == 20.53
+
+
+def test_extract_email_context():
+    ctx = extract_email_context(
+        subject="[10912] Daily Back Office Reports - Shift 2 - 2026-11-24",
+        sender="reports@dq.com",
+    )
+    assert ctx["store_code"] == "10912"
+    assert ctx["shift_type"] == "Shift 2"
+    assert ctx["report_date"] == date(2026, 11, 24)
+
+    ctx_alias = extract_email_context(
+        subject="Shift 1 Closeout",
+        recipients=["inbox+10912@restoorbit.com"],
+    )
+    assert ctx_alias["store_code"] == "10912"
+    assert ctx_alias["shift_type"] == "Shift 1"

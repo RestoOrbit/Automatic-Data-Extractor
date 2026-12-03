@@ -26,6 +26,7 @@ class MappedShiftFields(BaseModel):
     net_sales: float | None = Field(default=None, ge=0)
     labor_cost: float | None = Field(default=None, ge=0)
     labor_percent: float | None = Field(default=None, ge=0)
+    last_hour_sales: float | None = Field(default=None, ge=0)
     shift_minutes: int | None = Field(default=None, ge=0)
     shift_seconds: int | None = Field(default=None, ge=0, le=59)
     peak_minutes: int | None = Field(default=None, ge=0)
@@ -88,6 +89,7 @@ class FieldMappingRule(BaseModel):
         "net_sales",
         "labor_cost",
         "labor_percent",
+        "last_hour_sales",
         "shift_minutes",
         "shift_seconds",
         "peak_minutes",
@@ -116,6 +118,8 @@ class CreateExtractionRuleRequest(BaseModel):
     match_keywords: list[str] = Field(min_length=1)
     sender_pattern: str | None = None
     subject_pattern: str | None = None
+    filename_pattern: str | None = None
+    target_entity: str = Field(default="daily_shifts", min_length=2, max_length=100)
     default_shift_type: Literal["Shift 1", "Shift 2"] | None = None
     field_mappings: list[FieldMappingRule] = Field(min_length=1)
 

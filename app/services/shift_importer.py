@@ -73,6 +73,28 @@ class ShiftImporter:
     def __init__(self, db_pool: DatabasePool, settings: Settings) -> None:
         self._db = db_pool
         self._settings = settings
+        self._has_last_hour_sales_col: bool | None = None
+
+    async def _supports_last_hour_sales(self, conn: Any) -> bool:
+        """Check once whether daily_shifts.last_hour_sales column exists."""
+        if self._has_last_hour_sales_col is not None:
+            return self._has_last_hour_sales_col
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT 1 AS exists_flag
+                    FROM information_schema.columns
+                    WHERE table_name = 'daily_shifts'
+                      AND column_name = 'last_hour_sales'
+                    LIMIT 1
+                    """
+                )
+                row = await cur.fetchone()
+                self._has_last_hour_sales_col = bool(row)
+        except Exception:
+            self._has_last_hour_sales_col = False
+        return self._has_last_hour_sales_col
 
     async def _resolve_store(
         self,
@@ -224,6 +246,8 @@ class ShiftImporter:
             updates["labor_cost"] = round(float(mapped.labor_cost), 2)
         if mapped.labor_percent is not None:
             updates["labor_percent"] = round(float(mapped.labor_percent), 2)
+        if mapped.last_hour_sales is not None:
+            updates["last_hour_sales"] = round(float(mapped.last_hour_sales), 2)
         if mapped.trainees_count is not None:
             updates["trainees_count"] = int(mapped.trainees_count)
         if mapped.pulled_cars is not None:
@@ -426,6 +450,19 @@ class ShiftImporter:
                         ),
                     )
                     updated_row = await cur.fetchone()
+                    if (
+                        target_shift == "Shift 2"
+                        and "last_hour_sales" in selective_updates
+                        and await self._supports_last_hour_sales(conn)
+                    ):
+                        await cur.execute(
+                            """
+                            UPDATE daily_shifts
+                            SET last_hour_sales = %s
+                            WHERE id = %s
+                            """,
+                            (selective_updates["last_hour_sales"], str(updated_row["id"])),
+                        )
                     return ShiftImportOutcome(
                         imported=True,
                         action="updated_existing",
@@ -515,6 +552,19 @@ class ShiftImporter:
                     ),
                 )
                 inserted = await cur.fetchone()
+                if (
+                    target_shift == "Shift 2"
+                    and "last_hour_sales" in selective_updates
+                    and await self._supports_last_hour_sales(conn)
+                ):
+                    await cur.execute(
+                        """
+                        UPDATE daily_shifts
+                        SET last_hour_sales = %s
+                        WHERE id = %s
+                        """,
+                        (selective_updates["last_hour_sales"], str(inserted["id"])),
+                    )
                 return ShiftImportOutcome(
                     imported=True,
                     action="created_draft",

@@ -8,6 +8,10 @@ from app.models.schemas import DurationParts
 _CURRENCY_RE = re.compile(r"[-+]?\$?\s*([\d,]+(?:\.\d+)?)")
 _PERCENT_RE = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*%?")
 _STORE_CODE_RE = re.compile(r"\b(\d{4,6})\s*[-–]\s*([A-Za-z0-9 ,.&'-]+)")
+_EMAIL_STORE_CODE_RE = re.compile(
+    r"(?:store\s*#?\s*|\[|\+|#)(\d{4,5})\b|\b(\d{5})\b",
+    re.IGNORECASE,
+)
 _LONG_DATE_RE = re.compile(
     r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+"
     r"([A-Za-z]+\s+\d{1,2},\s+\d{4})",
@@ -155,3 +159,35 @@ def extract_store_header(text: str) -> tuple[str | None, str | None]:
         return None, "All DQ Locations"
 
     return None, None
+
+
+def extract_email_context(
+    subject: str | None = None,
+    sender: str | None = None,
+    recipients: list[str] | None = None,
+) -> dict[str, object]:
+    """Extract store_code, shift_type hint, and report_date from email metadata."""
+    haystack_parts = [subject or "", sender or "", *(recipients or [])]
+    combined = " ".join(part for part in haystack_parts if part).strip()
+
+    store_code: str | None = None
+    for candidate in (subject or "", *(recipients or []), sender or ""):
+        match = _EMAIL_STORE_CODE_RE.search(candidate)
+        if match:
+            store_code = match.group(1) or match.group(2)
+            break
+
+    shift_type: str | None = None
+    if subject:
+        subj_lower = subject.lower()
+        if re.search(r"\bshift\s*1\b", subj_lower) or re.search(r"\bam\s+shift\b", subj_lower):
+            shift_type = "Shift 1"
+        elif re.search(r"\bshift\s*2\b", subj_lower) or re.search(r"\bpm\s+shift\b", subj_lower):
+            shift_type = "Shift 2"
+
+    report_date = parse_report_date(combined)
+    return {
+        "store_code": store_code,
+        "shift_type": shift_type,
+        "report_date": report_date,
+    }

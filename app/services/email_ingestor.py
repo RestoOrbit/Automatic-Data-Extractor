@@ -32,6 +32,7 @@ class IngestedEmailMessage:
     subject: str
     sender: str
     received_at: datetime | None
+    recipients: list[str] = field(default_factory=list)
     attachments: list[EmailPdfAttachment] = field(default_factory=list)
 
 
@@ -114,6 +115,11 @@ class EmailIngestor:
                 subject = _decode_mime_header(msg.get("Subject"))
                 sender = _decode_mime_header(msg.get("From"))
                 message_id = _decode_mime_header(msg.get("Message-ID")) or None
+                recipients = [
+                    _decode_mime_header(val)
+                    for val in (msg.get_all("To", []) + msg.get_all("Delivered-To", []))
+                    if val
+                ]
 
                 if sender_filter and sender_filter not in sender.lower():
                     continue
@@ -162,6 +168,7 @@ class EmailIngestor:
                             subject=subject,
                             sender=sender,
                             received_at=received_at,
+                            recipients=recipients,
                             attachments=attachments,
                         )
                     )

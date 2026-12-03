@@ -69,6 +69,7 @@ async def extract_and_import_batch(
     files: list[UploadFile] = File(..., description="Multiple back-office PDF reports"),
     auto_import: bool = Form(default=True),
     deduplicate: bool = Form(default=False),
+    overwrite_submitted: bool | None = Form(default=None),
     store_id_override: UUID | None = Form(default=None),
     shift_date_override: date | None = Form(default=None),
     shift_type_override: Literal["Shift 1", "Shift 2"] | None = Form(default=None),
@@ -76,26 +77,25 @@ async def extract_and_import_batch(
     pipeline: ExtractionPipeline = Depends(get_pipeline),
 ) -> dict:
     """Upload multiple PDF reports (e.g. Sales & Labor + Kitchen Speed) and merge them into shifts."""
-    results: list[dict] = []
-    errors: list[dict] = []
-
-    for upload in files:
-        content = await upload.read()
-        try:
-            job = await pipeline.process_pdf(
-                content,
-                filename=upload.filename or "report.pdf",
-                source_type="upload",
-                organization_id=auth.organization_id,
-                store_id_override=store_id_override,
-                shift_date_override=shift_date_override,
-                shift_type_override=shift_type_override,
-                auto_import=auto_import,
-                deduplicate=deduplicate,
-            )
-            results.append(job.model_dump(mode="json"))
-        except Exception as exc:
-            errors.append({"filename": upload.filename, "error": str(exc)})
+    effective_store_override = store_id_override or (
+        UUID(auth.store_id) if auth.store_id and auth.role.lower() not in {"admin", "superadmin", "system"} else None
+    )
+    documents = [
+        (upload.filename or "report.pdf", await upload.read())
+        for upload in files
+    ]
+    jobs, errors = await pipeline.process_batch_pdfs(
+        documents,
+        source_type="upload",
+        organization_id=auth.organization_id,
+        store_id_override=effective_store_override,
+        shift_date_override=shift_date_override,
+        shift_type_override=shift_type_override,
+        auto_import=auto_import,
+        deduplicate=deduplicate,
+        overwrite_submitted=overwrite_submitted,
+    )
+    results = [job.model_dump(mode="json") for job in jobs]
 
     return {
         "success": len(errors) == 0,

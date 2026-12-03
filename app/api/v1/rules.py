@@ -25,7 +25,8 @@ async def list_rules(
             await cur.execute(
                 """
                 SELECT id, organization_id, name, report_key, match_keywords,
-                       sender_pattern, subject_pattern, default_shift_type,
+                       sender_pattern, subject_pattern, filename_pattern,
+                       target_entity, default_shift_type,
                        field_mappings, is_active, created_at, updated_at
                 FROM extractor_rules
                 WHERE is_active = 1
@@ -51,10 +52,10 @@ async def create_or_update_rule(
                 """
                 INSERT INTO extractor_rules (
                   organization_id, name, report_key, match_keywords,
-                  sender_pattern, subject_pattern, default_shift_type,
-                  field_mappings, is_active
+                  sender_pattern, subject_pattern, filename_pattern,
+                  target_entity, default_shift_type, field_mappings, is_active
                 ) VALUES (
-                  %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, 1
+                  %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, 1
                 )
                 ON CONFLICT (
                   COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid),
@@ -65,6 +66,8 @@ async def create_or_update_rule(
                   match_keywords = EXCLUDED.match_keywords,
                   sender_pattern = EXCLUDED.sender_pattern,
                   subject_pattern = EXCLUDED.subject_pattern,
+                  filename_pattern = EXCLUDED.filename_pattern,
+                  target_entity = EXCLUDED.target_entity,
                   default_shift_type = EXCLUDED.default_shift_type,
                   field_mappings = EXCLUDED.field_mappings,
                   updated_at = CURRENT_TIMESTAMP
@@ -77,6 +80,8 @@ async def create_or_update_rule(
                     json.dumps(payload.match_keywords),
                     payload.sender_pattern,
                     payload.subject_pattern,
+                    payload.filename_pattern,
+                    payload.target_entity,
                     payload.default_shift_type,
                     json.dumps([m.model_dump() for m in payload.field_mappings]),
                 ),

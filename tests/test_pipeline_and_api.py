@@ -86,6 +86,8 @@ def test_upload_extract_dry_run_sales_and_kitchen_reports():
         batch_data = res2.json()["data"]
         assert batch_data["processed_count"] == 2
         assert batch_data["error_count"] == 0
+        sales_result = batch_data["results"][0]
+        assert sales_result["extraction"]["mapped_shift"]["store_code"] == "10912"
         kitchen_result = batch_data["results"][1]
         assert kitchen_result["report_type"] == "kitchen_speed_of_service_by_hour"
         assert kitchen_result["extraction"]["mapped_shift"]["shift_minutes"] == 5

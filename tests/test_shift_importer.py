@@ -56,6 +56,20 @@ def test_build_selective_updates_only_non_null_fields():
         }
     }
 
+    last_hour_extraction = ExtractionResult(
+        report_type="custom_shift2",
+        report_title="Custom Shift 2",
+        confidence=0.95,
+        mapped_shift=MappedShiftFields(
+            shift_date=date(2026, 11, 24),
+            shift_type="Shift 2",
+            last_hour_sales=240.19,
+        ),
+    )
+    assert ShiftImporter.build_selective_updates(last_hour_extraction) == {
+        "last_hour_sales": 240.19,
+    }
+
 
 def test_resolve_shift_timing_from_store_schedule():
     schedule = {

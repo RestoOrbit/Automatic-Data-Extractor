@@ -2,6 +2,7 @@
 
 import json
 import time
+from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal
 from uuid import UUID
@@ -21,8 +22,21 @@ from app.models.schemas import ExtractionResult, JobResponse, ShiftImportOutcome
 from app.services.email_ingestor import EmailIngestor
 from app.services.shift_importer import ShiftImporter
 from app.utils.hashing import sha256_bytes
+from app.utils.parsers import extract_email_context
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class _PreparedPdf:
+    """Intermediate extracted state prior to sibling context enrichment & DB import."""
+
+    filename: str
+    pdf_bytes: bytes
+    digest: str
+    started_perf: float
+    extraction: ExtractionResult | None = None
+    duplicate_job: JobResponse | None = None
 
 
 class ExtractionPipeline:
@@ -69,6 +83,7 @@ class ExtractionPipeline:
         self,
         doc: ParsedPdfDocument,
         organization_id: UUID | str | None,
+        filename: str = "",
         email_sender: str | None = None,
         email_subject: str | None = None,
     ) -> dict[str, Any] | None:
@@ -78,7 +93,8 @@ class ExtractionPipeline:
                     await cur.execute(
                         """
                         SELECT id, organization_id, name, report_key, match_keywords,
-                               sender_pattern, subject_pattern, default_shift_type, field_mappings
+                               sender_pattern, subject_pattern, filename_pattern,
+                               target_entity, default_shift_type, field_mappings
                         FROM extractor_rules
                         WHERE is_active = 1
                           AND (organization_id IS NULL OR organization_id = %s)
@@ -92,16 +108,21 @@ class ExtractionPipeline:
             return None
 
         text_lower = doc.full_text.lower()
+        filename_lower = filename.lower()
         for rule in rules:
             keywords = rule.get("match_keywords") or []
-            if keywords and all(str(kw).lower() in text_lower for kw in keywords):
-                if rule.get("sender_pattern") and email_sender:
-                    if rule["sender_pattern"].lower() not in email_sender.lower():
-                        continue
-                if rule.get("subject_pattern") and email_subject:
-                    if rule["subject_pattern"].lower() not in email_subject.lower():
-                        continue
-                return rule
+            if keywords and not all(str(kw).lower() in text_lower for kw in keywords):
+                continue
+            if rule.get("filename_pattern"):
+                if str(rule["filename_pattern"]).lower() not in filename_lower:
+                    continue
+            if rule.get("sender_pattern"):
+                if not email_sender or str(rule["sender_pattern"]).lower() not in email_sender.lower():
+                    continue
+            if rule.get("subject_pattern"):
+                if not email_subject or str(rule["subject_pattern"]).lower() not in email_subject.lower():
+                    continue
+            return rule
         return None
 
     async def _record_job(
@@ -178,23 +199,20 @@ class ExtractionPipeline:
             logger.warning("job_audit_insert_failed", error=str(exc), filename=filename)
             return None
 
-    async def process_pdf(
+    async def _prepare_pdf(
         self,
         pdf_bytes: bytes,
         filename: str,
         *,
-        source_type: Literal["email", "upload", "api"] = "upload",
-        organization_id: UUID | str | None = None,
-        store_id_override: UUID | str | None = None,
-        shift_date_override: date | None = None,
-        shift_type_override: Literal["Shift 1", "Shift 2"] | None = None,
-        auto_import: bool = True,
-        deduplicate: bool = True,
-        overwrite_submitted: bool | None = None,
-        persist_job: bool = True,
-        email_meta: dict[str, Any] | None = None,
-    ) -> JobResponse:
-        """Process a single PDF document end-to-end."""
+        source_type: Literal["email", "upload", "api"],
+        organization_id: UUID | str | None,
+        store_id_override: UUID | str | None,
+        shift_type_override: Literal["Shift 1", "Shift 2"] | None,
+        deduplicate: bool,
+        persist_job: bool,
+        email_meta: dict[str, Any] | None,
+    ) -> _PreparedPdf:
+        """Validate, deduplicate, parse PDF, and run matching extractor."""
         started = time.perf_counter()
         validate_pdf_bytes(pdf_bytes, filename, self._settings.max_pdf_size_bytes)
         digest = sha256_bytes(pdf_bytes)
@@ -203,34 +221,39 @@ class ExtractionPipeline:
             dup = await self._find_duplicate_job(digest)
             if dup:
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
-                return JobResponse(
-                    job_id=dup["id"],
-                    status="skipped_duplicate",
-                    source_type=source_type,
+                return _PreparedPdf(
                     filename=filename,
-                    file_sha256=digest,
-                    report_type=dup["report_type"],
-                    processing_ms=elapsed_ms,
-                    extraction=ExtractionResult(
+                    pdf_bytes=pdf_bytes,
+                    digest=digest,
+                    started_perf=started,
+                    duplicate_job=JobResponse(
+                        job_id=dup["id"],
+                        status="skipped_duplicate",
+                        source_type=source_type,
+                        filename=filename,
+                        file_sha256=digest,
                         report_type=dup["report_type"],
-                        report_title=dup["report_type"],
-                        confidence=1.0,
-                        report_date=dup.get("report_date"),
-                        extracted_data=dup.get("extracted_data") or {},
-                    ),
-                    shift_import=ShiftImportOutcome(
-                        imported=False,
-                        action="dry_run",
-                        daily_shift_id=dup.get("target_daily_shift_id"),
-                        store_id=dup.get("store_id"),
-                        shift_date=dup.get("report_date"),
-                        shift_type=dup.get("shift_type"),
-                        message="Skipped duplicate PDF already processed with identical SHA-256",
+                        processing_ms=elapsed_ms,
+                        extraction=ExtractionResult(
+                            report_type=dup["report_type"],
+                            report_title=dup["report_type"],
+                            confidence=1.0,
+                            report_date=dup.get("report_date"),
+                            extracted_data=dup.get("extracted_data") or {},
+                        ),
+                        shift_import=ShiftImportOutcome(
+                            imported=False,
+                            action="dry_run",
+                            daily_shift_id=dup.get("target_daily_shift_id"),
+                            store_id=dup.get("store_id"),
+                            shift_date=dup.get("report_date"),
+                            shift_type=dup.get("shift_type"),
+                            message="Skipped duplicate PDF already processed with identical SHA-256",
+                        ),
                     ),
                 )
 
         doc = read_pdf_document(pdf_bytes, filename=filename)
-
         extractor, score = self._registry.resolve(doc, filename)
         extraction: ExtractionResult | None = None
 
@@ -244,6 +267,7 @@ class ExtractionPipeline:
             rule = await self._find_matching_rule(
                 doc,
                 organization_id=organization_id,
+                filename=filename,
                 email_sender=(email_meta or {}).get("sender"),
                 email_subject=(email_meta or {}).get("subject"),
             )
@@ -280,31 +304,98 @@ class ExtractionPipeline:
                 f"PDF '{filename}' did not match any built-in report extractor or active rule"
             )
 
-        shift_outcome: ShiftImportOutcome | None = None
-        if auto_import:
-            shift_outcome = await self._shift_importer.apply_extraction(
-                extraction,
-                organization_id=organization_id,
-                store_id_override=store_id_override,
-                shift_date_override=shift_date_override,
-                shift_type_override=shift_type_override,
-                email_subject=(email_meta or {}).get("subject"),
-                dry_run=False,
-                overwrite_submitted=overwrite_submitted,
-            )
-        else:
-            shift_outcome = await self._shift_importer.apply_extraction(
-                extraction,
-                organization_id=organization_id,
-                store_id_override=store_id_override,
-                shift_date_override=shift_date_override,
-                shift_type_override=shift_type_override,
-                email_subject=(email_meta or {}).get("subject"),
-                dry_run=True,
-            )
+        return _PreparedPdf(
+            filename=filename,
+            pdf_bytes=pdf_bytes,
+            digest=digest,
+            started_perf=started,
+            extraction=extraction,
+        )
+
+    @staticmethod
+    def _enrich_batch_context(
+        prepared_items: list[_PreparedPdf],
+        email_meta: dict[str, Any] | None = None,
+    ) -> None:
+        """Propagate unambiguous store_code and report_date across email/batch sibling PDFs."""
+        email_ctx = extract_email_context(
+            subject=(email_meta or {}).get("subject"),
+            sender=(email_meta or {}).get("sender"),
+            recipients=(email_meta or {}).get("recipients"),
+        )
+
+        store_codes = {
+            item.extraction.mapped_shift.store_code
+            for item in prepared_items
+            if item.extraction and item.extraction.mapped_shift.store_code
+        }
+        if email_ctx["store_code"]:
+            store_codes.add(str(email_ctx["store_code"]))
+
+        resolved_store_code = next(iter(store_codes)) if len(store_codes) == 1 else None
+
+        report_dates = {
+            item.extraction.mapped_shift.shift_date or item.extraction.report_date
+            for item in prepared_items
+            if item.extraction and (item.extraction.mapped_shift.shift_date or item.extraction.report_date)
+        }
+        if not report_dates and email_ctx["report_date"]:
+            report_dates.add(email_ctx["report_date"])  # type: ignore[arg-type]
+
+        resolved_date = next(iter(report_dates)) if len(report_dates) == 1 else None
+        email_shift_type = email_ctx.get("shift_type")
+
+        for item in prepared_items:
+            ext = item.extraction
+            if not ext:
+                continue
+            if resolved_store_code and not ext.mapped_shift.store_code:
+                ext.mapped_shift.store_code = resolved_store_code
+                if not ext.store_code:
+                    ext.store_code = resolved_store_code
+                ext.warnings.append(
+                    f"Store code '{resolved_store_code}' inferred from sibling report/email context"
+                )
+            if resolved_date and not ext.mapped_shift.shift_date:
+                ext.mapped_shift.shift_date = resolved_date
+                if not ext.report_date:
+                    ext.report_date = resolved_date
+            if email_shift_type and not ext.mapped_shift.shift_type:
+                ext.mapped_shift.shift_type = email_shift_type  # type: ignore[assignment]
+
+    async def _finalize_prepared_pdf(
+        self,
+        prepared: _PreparedPdf,
+        *,
+        source_type: Literal["email", "upload", "api"],
+        organization_id: UUID | str | None,
+        store_id_override: UUID | str | None,
+        shift_date_override: date | None,
+        shift_type_override: Literal["Shift 1", "Shift 2"] | None,
+        auto_import: bool,
+        overwrite_submitted: bool | None,
+        persist_job: bool,
+        email_meta: dict[str, Any] | None,
+    ) -> JobResponse:
+        if prepared.duplicate_job is not None:
+            return prepared.duplicate_job
+
+        assert prepared.extraction is not None
+        extraction = prepared.extraction
+
+        shift_outcome = await self._shift_importer.apply_extraction(
+            extraction,
+            organization_id=organization_id,
+            store_id_override=store_id_override,
+            shift_date_override=shift_date_override,
+            shift_type_override=shift_type_override,
+            email_subject=(email_meta or {}).get("subject"),
+            dry_run=not auto_import,
+            overwrite_submitted=overwrite_submitted,
+        )
 
         job_status = "imported" if (shift_outcome and shift_outcome.imported) else "extracted"
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        elapsed_ms = int((time.perf_counter() - prepared.started_perf) * 1000)
 
         job_id: UUID | None = None
         if persist_job:
@@ -312,9 +403,9 @@ class ExtractionPipeline:
                 organization_id=organization_id,
                 store_id=shift_outcome.store_id if shift_outcome else store_id_override,
                 source_type=source_type,
-                filename=filename,
-                file_sha256=digest,
-                file_size_bytes=len(pdf_bytes),
+                filename=prepared.filename,
+                file_sha256=prepared.digest,
+                file_size_bytes=len(prepared.pdf_bytes),
                 report_type=extraction.report_type,
                 report_date=shift_outcome.shift_date if shift_outcome else extraction.report_date,
                 shift_type=shift_outcome.shift_type if shift_outcome else extraction.mapped_shift.shift_type,
@@ -330,7 +421,7 @@ class ExtractionPipeline:
 
         logger.info(
             "pdf_processed",
-            filename=filename,
+            filename=prepared.filename,
             report_type=extraction.report_type,
             status=job_status,
             processing_ms=elapsed_ms,
@@ -341,13 +432,118 @@ class ExtractionPipeline:
             job_id=job_id,
             status=job_status,
             source_type=source_type,
-            filename=filename,
-            file_sha256=digest,
+            filename=prepared.filename,
+            file_sha256=prepared.digest,
             report_type=extraction.report_type,
             processing_ms=elapsed_ms,
             extraction=extraction,
             shift_import=shift_outcome,
         )
+
+    async def process_pdf(
+        self,
+        pdf_bytes: bytes,
+        filename: str,
+        *,
+        source_type: Literal["email", "upload", "api"] = "upload",
+        organization_id: UUID | str | None = None,
+        store_id_override: UUID | str | None = None,
+        shift_date_override: date | None = None,
+        shift_type_override: Literal["Shift 1", "Shift 2"] | None = None,
+        auto_import: bool = True,
+        deduplicate: bool = True,
+        overwrite_submitted: bool | None = None,
+        persist_job: bool = True,
+        email_meta: dict[str, Any] | None = None,
+    ) -> JobResponse:
+        """Process a single PDF document end-to-end."""
+        prepared = await self._prepare_pdf(
+            pdf_bytes,
+            filename,
+            source_type=source_type,
+            organization_id=organization_id,
+            store_id_override=store_id_override,
+            shift_type_override=shift_type_override,
+            deduplicate=deduplicate,
+            persist_job=persist_job,
+            email_meta=email_meta,
+        )
+        if email_meta:
+            self._enrich_batch_context([prepared], email_meta=email_meta)
+
+        return await self._finalize_prepared_pdf(
+            prepared,
+            source_type=source_type,
+            organization_id=organization_id,
+            store_id_override=store_id_override,
+            shift_date_override=shift_date_override,
+            shift_type_override=shift_type_override,
+            auto_import=auto_import,
+            overwrite_submitted=overwrite_submitted,
+            persist_job=persist_job,
+            email_meta=email_meta,
+        )
+
+    async def process_batch_pdfs(
+        self,
+        documents: list[tuple[str, bytes]],
+        *,
+        source_type: Literal["email", "upload", "api"] = "upload",
+        organization_id: UUID | str | None = None,
+        store_id_override: UUID | str | None = None,
+        shift_date_override: date | None = None,
+        shift_type_override: Literal["Shift 1", "Shift 2"] | None = None,
+        auto_import: bool = True,
+        deduplicate: bool = True,
+        overwrite_submitted: bool | None = None,
+        persist_job: bool = True,
+        email_meta: dict[str, Any] | None = None,
+    ) -> tuple[list[JobResponse], list[dict[str, str]]]:
+        """Process multiple sibling PDFs together so store/date context propagates across them."""
+        prepared_items: list[_PreparedPdf] = []
+        errors: list[dict[str, str]] = []
+
+        for filename, content in documents:
+            try:
+                prepared = await self._prepare_pdf(
+                    content,
+                    filename,
+                    source_type=source_type,
+                    organization_id=organization_id,
+                    store_id_override=store_id_override,
+                    shift_type_override=shift_type_override,
+                    deduplicate=deduplicate,
+                    persist_job=persist_job,
+                    email_meta=email_meta,
+                )
+                prepared_items.append(prepared)
+            except Exception as exc:
+                logger.error("batch_pdf_prepare_failed", filename=filename, error=str(exc))
+                errors.append({"filename": filename, "error": str(exc)})
+
+        self._enrich_batch_context(prepared_items, email_meta=email_meta)
+
+        results: list[JobResponse] = []
+        for prepared in prepared_items:
+            try:
+                job = await self._finalize_prepared_pdf(
+                    prepared,
+                    source_type=source_type,
+                    organization_id=organization_id,
+                    store_id_override=store_id_override,
+                    shift_date_override=shift_date_override,
+                    shift_type_override=shift_type_override,
+                    auto_import=auto_import,
+                    overwrite_submitted=overwrite_submitted,
+                    persist_job=persist_job,
+                    email_meta=email_meta,
+                )
+                results.append(job)
+            except Exception as exc:
+                logger.error("batch_pdf_import_failed", filename=prepared.filename, error=str(exc))
+                errors.append({"filename": prepared.filename, "error": str(exc)})
+
+        return results, errors
 
     async def poll_and_process_inbox(
         self,
@@ -361,7 +557,7 @@ class ExtractionPipeline:
         shift_type_override: Literal["Shift 1", "Shift 2"] | None = None,
         store_id_override: UUID | str | None = None,
     ) -> dict[str, Any]:
-        """Poll IMAP mailbox for PDFs, process each attachment, and mark processed emails."""
+        """Poll IMAP mailbox for PDFs, propagate sibling context per email, and auto-import."""
         messages = await ingestor.fetch_pdf_emails(
             mailbox=mailbox,
             search_criteria=search_criteria,
@@ -377,62 +573,57 @@ class ExtractionPipeline:
         processed_uids: list[str] = []
 
         for msg in messages:
-            all_attachments_ok = True
-            for attachment in msg.attachments:
-                try:
-                    result = await self.process_pdf(
-                        attachment.content,
-                        attachment.filename,
-                        source_type="email",
-                        organization_id=organization_id,
-                        store_id_override=store_id_override,
-                        shift_type_override=shift_type_override,
-                        auto_import=auto_import,
-                        deduplicate=True,
-                        email_meta={
-                            "uid": msg.uid,
-                            "message_id": msg.message_id,
-                            "subject": msg.subject,
-                            "sender": msg.sender,
-                            "received_at": msg.received_at,
-                        },
-                    )
-                    if result.status == "skipped_duplicate":
-                        pdfs_skipped_duplicate += 1
-                    else:
-                        pdfs_processed += 1
-                        if result.shift_import and result.shift_import.imported:
-                            pdfs_imported += 1
+            docs = [(att.filename, att.content) for att in msg.attachments]
+            results, errors = await self.process_batch_pdfs(
+                docs,
+                source_type="email",
+                organization_id=organization_id,
+                store_id_override=store_id_override,
+                shift_type_override=shift_type_override,
+                auto_import=auto_import,
+                deduplicate=True,
+                email_meta={
+                    "uid": msg.uid,
+                    "message_id": msg.message_id,
+                    "subject": msg.subject,
+                    "sender": msg.sender,
+                    "recipients": msg.recipients,
+                    "received_at": msg.received_at,
+                },
+            )
 
-                    jobs_summary.append(
-                        {
-                            "job_id": str(result.job_id) if result.job_id else None,
-                            "filename": result.filename,
-                            "report_type": result.report_type,
-                            "status": result.status,
-                            "shift_import_action": (
-                                result.shift_import.action if result.shift_import else None
-                            ),
-                        }
-                    )
-                except Exception as exc:
-                    all_attachments_ok = False
-                    pdfs_failed += 1
-                    logger.error(
-                        "email_attachment_processing_failed",
-                        filename=attachment.filename,
-                        subject=msg.subject,
-                        error=str(exc),
-                    )
-                    jobs_summary.append(
-                        {
-                            "filename": attachment.filename,
-                            "status": "failed",
-                            "error": str(exc),
-                        }
-                    )
+            for result in results:
+                if result.status == "skipped_duplicate":
+                    pdfs_skipped_duplicate += 1
+                else:
+                    pdfs_processed += 1
+                    if result.shift_import and result.shift_import.imported:
+                        pdfs_imported += 1
 
-            if all_attachments_ok:
+                jobs_summary.append(
+                    {
+                        "job_id": str(result.job_id) if result.job_id else None,
+                        "filename": result.filename,
+                        "report_type": result.report_type,
+                        "status": result.status,
+                        "store_code": result.extraction.mapped_shift.store_code,
+                        "shift_import_action": (
+                            result.shift_import.action if result.shift_import else None
+                        ),
+                    }
+                )
+
+            for err in errors:
+                pdfs_failed += 1
+                jobs_summary.append(
+                    {
+                        "filename": err["filename"],
+                        "status": "failed",
+                        "error": err["error"],
+                    }
+                )
+
+            if not errors:
                 processed_uids.append(msg.uid)
 
         if processed_uids:

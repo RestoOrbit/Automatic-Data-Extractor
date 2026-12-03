@@ -110,7 +110,59 @@ async def test_email_ingestor_extracts_pdf_attachments_and_polls_pipeline():
     assert summary["pdfs_processed"] == 2
     assert summary["pdfs_failed"] == 0
     assert summary["jobs"][0]["report_type"] == "sales_and_labor_by_hour"
+    assert summary["jobs"][0]["store_code"] == "10912"
     assert summary["jobs"][1]["report_type"] == "kitchen_speed_of_service_by_hour"
+    assert summary["jobs"][1]["store_code"] == "10912"
+
+
+@pytest.mark.asyncio
+async def test_email_subject_store_code_applies_to_all_locations_pdf():
+    settings = Settings(
+        ENV="test",
+        IMAP_ENABLED=True,
+        IMAP_USER="reports@restoorbit.com",
+        IMAP_PASSWORD="app-password",
+    )
+    mime_msg = EmailMessage()
+    mime_msg["Subject"] = "Store #10912 Daily Sales & Labor - Shift 2"
+    mime_msg["From"] = "backoffice@dq-pos.com"
+    mime_msg["To"] = "reports+10912@restoorbit.com"
+    mime_msg.set_content("Sales report attached.")
+    mime_msg.add_attachment(
+        build_sales_and_labor_pdf(),
+        maintype="application",
+        subtype="pdf",
+        filename="Sales_and_Labor.pdf",
+    )
+    raw_bytes = mime_msg.as_bytes()
+
+    class SingleImapClient:
+        def select(self, mailbox, readonly=False):
+            return "OK", [b"1"]
+
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b"202"]
+            if command == "fetch":
+                return "OK", [(b"202 (RFC822)", raw_bytes)]
+            return "OK", []
+
+        def close(self):
+            return "OK", []
+
+        def logout(self):
+            return "BYE", []
+
+    ingestor = EmailIngestor(settings)
+    ingestor._connect = MagicMock(return_value=SingleImapClient())  # type: ignore[method-assign]
+
+    pipeline = ExtractionPipeline(MagicMock(), settings)
+    pipeline._find_duplicate_job = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    pipeline._record_job = AsyncMock(return_value=uuid4())  # type: ignore[method-assign]
+
+    summary = await pipeline.poll_and_process_inbox(ingestor, auto_import=False)
+    assert summary["pdfs_processed"] == 1
+    assert summary["jobs"][0]["store_code"] == "10912"
 
 
 @pytest.mark.asyncio
