@@ -199,6 +199,111 @@ class ExtractionPipeline:
             logger.warning("job_audit_insert_failed", error=str(exc), filename=filename)
             return None
 
+    async def _record_email_notification(
+        self,
+        *,
+        results: list[JobResponse],
+        email_subject: str,
+        organization_id: UUID | str | None = None,
+    ) -> None:
+        """Create a single store-scoped notification when an email's reports are extracted/imported."""
+        active_results = [r for r in results if r.status in ("imported", "extracted")]
+        if not active_results:
+            return
+
+        store_id: UUID | None = None
+        store_name: str | None = None
+        store_code: str | None = None
+        shift_type: str | None = None
+        shift_date: date | None = None
+        daily_shift_id: UUID | None = None
+        any_imported = False
+
+        for res in active_results:
+            if res.shift_import:
+                if res.shift_import.imported:
+                    any_imported = True
+                store_id = store_id or res.shift_import.store_id
+                store_name = store_name or res.shift_import.store_name
+                shift_type = shift_type or res.shift_import.shift_type
+                shift_date = shift_date or res.shift_import.shift_date
+                daily_shift_id = daily_shift_id or res.shift_import.daily_shift_id
+            mapped = res.extraction.mapped_shift
+            store_code = store_code or mapped.store_code
+            shift_type = shift_type or mapped.shift_type
+            shift_date = shift_date or mapped.report_date
+
+        org_id_str = str(organization_id) if organization_id else None
+
+        try:
+            async with self._db.connection() as conn:
+                async with conn.cursor() as cur:
+                    if store_id:
+                        await cur.execute(
+                            "SELECT organization_id, code, name FROM stores WHERE id = %s LIMIT 1",
+                            (str(store_id),),
+                        )
+                        store_row = await cur.fetchone()
+                        if store_row:
+                            org_id_str = org_id_str or str(store_row["organization_id"])
+                            store_code = store_code or store_row.get("code")
+                            store_name = store_name or store_row.get("name")
+
+                    if not org_id_str:
+                        return
+
+                    if store_code and store_name:
+                        store_label = f"{store_code} - {store_name}"
+                    else:
+                        store_label = store_name or store_code or "Store"
+
+                    shift_label = shift_type or "Shift"
+                    date_str = shift_date.strftime("%m/%d/%Y") if shift_date else "N/A"
+                    report_label = (email_subject or "").strip() or f"{store_label} - {shift_label} Report"
+
+                    if any_imported:
+                        title = f"POS Report Synced — {store_label} ({shift_label})"
+                        message = (
+                            f"Email arrived and reports were extracted and added to the system "
+                            f"for {report_label} (Business Date: {date_str})."
+                        )
+                    else:
+                        title = f"POS Report Extracted — {store_label} ({shift_label})"
+                        message = (
+                            f"Email arrived and reports were extracted for {report_label} "
+                            f"(Business Date: {date_str})."
+                        )
+
+                    metadata = {
+                        "storeCode": store_code,
+                        "storeName": store_name,
+                        "shiftType": shift_type,
+                        "shiftDate": shift_date.isoformat() if shift_date else None,
+                        "dailyShiftId": str(daily_shift_id) if daily_shift_id else None,
+                        "emailSubject": email_subject,
+                        "filenames": [r.filename for r in active_results],
+                        "imported": any_imported,
+                    }
+
+                    await cur.execute(
+                        """
+                        INSERT INTO notifications (
+                          organization_id, store_id, title, message, event_type, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                        """,
+                        (
+                            org_id_str,
+                            str(store_id) if store_id else None,
+                            title[:255],
+                            message,
+                            "report_imported" if any_imported else "report_extracted",
+                            json.dumps(metadata),
+                        ),
+                    )
+        except Exception as exc:
+            logger.debug("email_notification_insert_skipped", error=str(exc))
+
     async def _prepare_pdf(
         self,
         pdf_bytes: bytes,
@@ -517,6 +622,16 @@ class ExtractionPipeline:
                     email_meta=email_meta,
                 )
                 prepared_items.append(prepared)
+            except UnsupportedReportError as exc:
+                if source_type == "email":
+                    logger.info(
+                        "email_unsupported_pdf_skipped",
+                        filename=filename,
+                        reason=str(exc),
+                    )
+                    continue
+                logger.error("batch_pdf_prepare_failed", filename=filename, error=str(exc))
+                errors.append({"filename": filename, "error": str(exc)})
             except Exception as exc:
                 logger.error("batch_pdf_prepare_failed", filename=filename, error=str(exc))
                 errors.append({"filename": filename, "error": str(exc)})
@@ -625,6 +740,12 @@ class ExtractionPipeline:
 
             if not errors:
                 processed_uids.append(msg.uid)
+
+            await self._record_email_notification(
+                results=results,
+                email_subject=msg.subject,
+                organization_id=organization_id,
+            )
 
         if processed_uids:
             await ingestor.mark_messages_processed(processed_uids, mailbox=mailbox)

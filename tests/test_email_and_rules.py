@@ -57,6 +57,7 @@ async def test_email_ingestor_extracts_pdf_attachments_and_polls_pipeline():
         IMAP_USER="reports@restoorbit.com",
         IMAP_PASSWORD="app-password",
         IMAP_SENDER_FILTER="",
+        IMAP_MOVE_PROCESSED_FOLDER="",
     )
 
     # Build a real RFC822 MIME message containing two back-office PDF attachments
@@ -171,6 +172,83 @@ async def test_email_ingestor_supports_comma_separated_sender_filter():
 
 
 @pytest.mark.asyncio
+async def test_email_poll_skips_unsupported_pdf_like_refund_detail_and_marks_processed():
+    settings = Settings(
+        ENV="test",
+        IMAP_ENABLED=True,
+        IMAP_USER="reports@restoorbit.com",
+        IMAP_PASSWORD="app-password",
+        IMAP_SENDER_FILTER="",
+        IMAP_MOVE_PROCESSED_FOLDER="",
+    )
+
+    mime_msg = EmailMessage()
+    mime_msg["Subject"] = "13129 - Jasper - Shift 1 Report"
+    mime_msg["From"] = "noreply@parpos.com"
+    mime_msg.set_content("Your requested reports are attached.")
+    mime_msg.add_attachment(
+        build_sales_and_labor_pdf(),
+        maintype="application",
+        subtype="pdf",
+        filename="Hourly Sales And Labor.pdf",
+    )
+    # Valid PDF that isn't a supported report type yet (e.g. Refund Detail.pdf)
+    import io
+    from reportlab.pdfgen import canvas as rl_canvas
+
+    refund_buf = io.BytesIO()
+    c = rl_canvas.Canvas(refund_buf)
+    c.drawString(50, 750, "Refund Detail")
+    c.drawString(50, 730, "Order Id  Employee  Refund Time  Amount")
+    c.save()
+
+    mime_msg.add_attachment(
+        refund_buf.getvalue(),
+        maintype="application",
+        subtype="pdf",
+        filename="Refund Detail.pdf",
+    )
+    raw_bytes = mime_msg.as_bytes()
+
+    marked_uids = []
+
+    class FakeImapClient:
+        def select(self, mailbox, readonly=False):
+            return "OK", [b"1"]
+
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b"55"]
+            if command == "fetch":
+                return "OK", [(b"55 (RFC822)", raw_bytes)]
+            return "OK", []
+
+        def close(self):
+            return "OK", []
+
+        def logout(self):
+            return "BYE", []
+
+    ingestor = EmailIngestor(settings)
+    ingestor._connect = MagicMock(return_value=FakeImapClient())  # type: ignore[method-assign]
+
+    async def fake_mark(uids, mailbox=None):
+        marked_uids.extend(uids)
+
+    ingestor.mark_messages_processed = fake_mark  # type: ignore[method-assign]
+
+    mock_db = MagicMock()
+    pipeline = ExtractionPipeline(mock_db, settings)
+    pipeline._find_duplicate_job = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    pipeline._record_job = AsyncMock(return_value=uuid4())  # type: ignore[method-assign]
+
+    summary = await pipeline.poll_and_process_inbox(ingestor, auto_import=False)
+    assert summary["pdfs_processed"] == 1
+    assert summary["pdfs_failed"] == 0
+    assert marked_uids == ["55"]
+
+
+@pytest.mark.asyncio
 async def test_email_subject_store_code_applies_to_all_locations_pdf():
     settings = Settings(
         ENV="test",
@@ -178,6 +256,7 @@ async def test_email_subject_store_code_applies_to_all_locations_pdf():
         IMAP_USER="reports@restoorbit.com",
         IMAP_PASSWORD="app-password",
         IMAP_SENDER_FILTER="",
+        IMAP_MOVE_PROCESSED_FOLDER="",
     )
     mime_msg = EmailMessage()
     mime_msg["Subject"] = "Store #10912 Daily Sales & Labor - Shift 2"
