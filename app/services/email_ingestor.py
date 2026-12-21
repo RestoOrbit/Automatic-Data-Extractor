@@ -94,7 +94,11 @@ class EmailIngestor:
             # Process most recent messages up to max_messages
             target_uids = uids[-max_messages:]
 
-            sender_filter = self._settings.IMAP_SENDER_FILTER.strip().lower()
+            sender_filters = [
+                part.strip().lower()
+                for part in self._settings.IMAP_SENDER_FILTER.split(",")
+                if part.strip()
+            ]
             subject_filter = self._settings.IMAP_SUBJECT_FILTER.strip().lower()
 
             for uid_bytes in target_uids:
@@ -121,7 +125,8 @@ class EmailIngestor:
                     if val
                 ]
 
-                if sender_filter and sender_filter not in sender.lower():
+                sender_lower = sender.lower()
+                if sender_filters and not any(flt in sender_lower for flt in sender_filters):
                     continue
                 if subject_filter and subject_filter not in subject.lower():
                     continue

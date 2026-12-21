@@ -56,6 +56,7 @@ async def test_email_ingestor_extracts_pdf_attachments_and_polls_pipeline():
         IMAP_ENABLED=True,
         IMAP_USER="reports@restoorbit.com",
         IMAP_PASSWORD="app-password",
+        IMAP_SENDER_FILTER="",
     )
 
     # Build a real RFC822 MIME message containing two back-office PDF attachments
@@ -116,12 +117,67 @@ async def test_email_ingestor_extracts_pdf_attachments_and_polls_pipeline():
 
 
 @pytest.mark.asyncio
+async def test_email_ingestor_supports_comma_separated_sender_filter():
+    settings = Settings(
+        ENV="test",
+        IMAP_ENABLED=True,
+        IMAP_USER="reports@restoorbit.com",
+        IMAP_PASSWORD="app-password",
+        IMAP_SENDER_FILTER="noreply@parpos.com, no-reply@hmeqsr.com",
+    )
+
+    def _make_raw(sender: str, subject: str) -> bytes:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg.set_content("Report attached.")
+        msg.add_attachment(
+            build_sales_and_labor_pdf(),
+            maintype="application",
+            subtype="pdf",
+            filename="report.pdf",
+        )
+        return msg.as_bytes()
+
+    raw_par = _make_raw("PAR POS Software <noreply@parpos.com>", "PAR Report")
+    raw_hme = _make_raw("HME QSR <no-reply@hmeqsr.com>", "HME Report")
+    raw_spam = _make_raw("YouTube <no-reply@youtube.com>", "Terms update")
+
+    class FakeImapClient:
+        def select(self, mailbox, readonly=False):
+            return "OK", [b"1"]
+
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b"1 2 3"]
+            if command == "fetch":
+                uid = args[0]
+                mapping = {b"1": raw_par, b"2": raw_hme, b"3": raw_spam}
+                return "OK", [(b"fetch", mapping[uid])]
+            return "OK", []
+
+        def close(self):
+            return "OK", []
+
+        def logout(self):
+            return "BYE", []
+
+    ingestor = EmailIngestor(settings)
+    ingestor._connect = MagicMock(return_value=FakeImapClient())  # type: ignore[method-assign]
+
+    messages = await ingestor.fetch_pdf_emails()
+    assert len(messages) == 2
+    assert [m.subject for m in messages] == ["PAR Report", "HME Report"]
+
+
+@pytest.mark.asyncio
 async def test_email_subject_store_code_applies_to_all_locations_pdf():
     settings = Settings(
         ENV="test",
         IMAP_ENABLED=True,
         IMAP_USER="reports@restoorbit.com",
         IMAP_PASSWORD="app-password",
+        IMAP_SENDER_FILTER="",
     )
     mime_msg = EmailMessage()
     mime_msg["Subject"] = "Store #10912 Daily Sales & Labor - Shift 2"
