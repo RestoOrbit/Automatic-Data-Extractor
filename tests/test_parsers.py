@@ -1,15 +1,23 @@
-"""Unit tests for deterministic parsers."""
+"""Unit tests for deterministic parsers, shift windows, and identification hierarchy."""
 
 from datetime import date
 
 from app.utils.parsers import (
+    average_durations,
     extract_email_context,
+    extract_store_code_from_text,
     extract_store_header,
+    get_front_timer_column_for_store,
+    infer_shift_from_hourly_rows,
+    is_hour_in_shift_window,
     parse_currency,
     parse_duration,
     parse_int,
     parse_percent,
     parse_report_date,
+    parse_shift_window,
+    parse_time_to_minutes,
+    resolve_identifier_by_priority,
 )
 
 
@@ -34,16 +42,98 @@ def test_parse_duration_handles_mm_ss_and_h_mm_ss():
     assert long_dur.total_seconds == 3745
 
 
+def test_average_durations_excludes_zero_by_default():
+    avg = average_durations(["2:57", "1:42", "2:20", "2:38", "0:42", "0:00"], exclude_zero=True)
+    assert avg is not None
+    assert avg.minutes == 2
+    assert avg.seconds == 4
+    assert average_durations(["0:00", "00:00"], exclude_zero=True) is None
+
+
+def test_shift_window_half_open_boundaries():
+    schedule = {
+        "tuesday": {
+            "shift1": {"from": "10:00 AM", "to": "4:00 PM"},
+            "shift2": {"from": "4:00 PM", "to": "10:00 PM"},
+        }
+    }
+    s1_start, s1_end, _ = parse_shift_window(schedule, date(2026, 12, 22), "Shift 1")
+    assert (s1_start, s1_end) == (600, 960)
+    assert is_hour_in_shift_window("9:00 AM", s1_start, s1_end) is False
+    assert is_hour_in_shift_window("10:00 AM", s1_start, s1_end) is True
+    assert is_hour_in_shift_window("3:00 PM - 3:59 PM", s1_start, s1_end) is True
+    assert is_hour_in_shift_window("4:00 PM", s1_start, s1_end) is False
+
+    s2_start, s2_end, _ = parse_shift_window(schedule, date(2026, 12, 22), "Shift 2")
+    assert (s2_start, s2_end) == (960, 1320)
+    assert is_hour_in_shift_window("3:00 PM", s2_start, s2_end) is False
+    assert is_hour_in_shift_window("4:00 PM", s2_start, s2_end) is True
+    assert is_hour_in_shift_window("9:00 PM - 9:59 PM", s2_start, s2_end) is True
+    assert is_hour_in_shift_window("10:00 PM", s2_start, s2_end) is False
+
+    assert parse_time_to_minutes("16:00") == 960
+    assert parse_time_to_minutes("12:00 AM") == 0
+
+
+def test_store_column_mapping_and_aliases():
+    assert get_front_timer_column_for_store("10912") == "fc_expo"
+    assert get_front_timer_column_for_store("43246") == "fc_expo"
+    assert get_front_timer_column_for_store("13129") == "dt_expeditor"
+    assert extract_store_code_from_text("Elijay Store Report") == "10912"
+    assert extract_store_code_from_text("Ellijay, GA 30540", allow_bare_five_digit=False) == "10912"
+    assert extract_store_code_from_text("Office Zip 30540", allow_bare_five_digit=False) is None
+
+
+def test_resolve_identifier_strict_priority_order():
+    # Subject beats Body beats Filename beats PDF
+    res = resolve_identifier_by_priority(
+        subject="HME ZOOM Nitro: Summary Daypart Report for DQ Metter #43246",
+        body="Please see the attached PDF for the Summary report by Daypart 1.",
+        filename="122226_43246_Summary_DP_Evening Shift .pdf",
+        pdf_store_code="10912",
+        pdf_shift_type="Shift 2",
+    )
+    assert res["store_code"] == "43246"
+    assert res["store_source"] == "subject"
+    assert res["shift_type"] == "Shift 1"
+    assert res["shift_source"] == "body"
+
+    # When subject/body omit shift, filename wins (including trailing space before .pdf)
+    res_fn = resolve_identifier_by_priority(
+        subject="HME Report",
+        body="Attached.",
+        filename="122226_13129_Summary_DP_Evening Shift .pdf",
+    )
+    assert res_fn["store_code"] == "13129"
+    assert res_fn["shift_type"] == "Shift 2"
+    assert res_fn["report_date"] == date(2026, 12, 22)
+
+
+def test_infer_shift_from_hourly_rows():
+    daytime = [
+        {"hour": "10:00 AM", "net_sales": 50.0, "labor_cost": 20.0},
+        {"hour": "2:00 PM", "net_sales": 120.0, "labor_cost": 30.0},
+    ]
+    full_day = daytime + [{"hour": "9:00 PM", "net_sales": 80.0, "labor_cost": 25.0}]
+    assert infer_shift_from_hourly_rows(daytime, shift2_start_min=960) == "Shift 1"
+    assert infer_shift_from_hourly_rows(full_day, shift2_start_min=960) == "Shift 2"
+
+
 def test_parse_report_date_long_and_numeric():
     assert parse_report_date("Tuesday, November 24, 2026") == date(2026, 11, 24)
     assert parse_report_date("11/24/2026 2:15:04 PM") == date(2026, 11, 24)
     assert parse_report_date("2026-11-24") == date(2026, 11, 24)
+    assert parse_report_date("Date Range: 12/22/2026 10:30:00 AM to 12/22/2026 9:29:59 PM") == date(2026, 12, 22)
+    assert parse_report_date("122226_43246_Summary_DP_Morning Shift.pdf", allow_compact_mmddyy=True) == date(2026, 12, 22)
 
 
 def test_extract_store_header():
     code, name = extract_store_header("Kitchen Speed of Service by Hour\n10912 - Ellijay, GA - GC-B")
     assert code == "10912"
     assert name == "10912 - Ellijay, GA - GC-B"
+
+    code_hme, _ = extract_store_header("Day Report\nStore: #43246\nPrint Date: 12/22/2026 9:30:01 PM")
+    assert code_hme == "43246"
 
     code_all, name_all = extract_store_header("Sales and Labor Report by Hour\nAll DQ Locations")
     assert code_all is None

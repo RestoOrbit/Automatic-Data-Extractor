@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     DEFAULT_SHIFT_TYPE: Literal["Shift 1", "Shift 2"] = "Shift 2"
     AUTO_IMPORT_ENABLED: bool = True
     OVERWRITE_SUBMITTED_SHIFTS: bool = False
+    # Optional JSON override mapping store code -> Kitchen Speed column key for Front Timer
+    # Default: {"10912": "fc_expo", "43246": "fc_expo", "13129": "dt_expeditor"}
+    STORE_FRONT_TIMER_COLUMNS: str = (
+        '{"10912":"fc_expo","43246":"fc_expo","13129":"dt_expeditor"}'
+    )
 
     @field_validator("CORS_ORIGINS")
     @classmethod

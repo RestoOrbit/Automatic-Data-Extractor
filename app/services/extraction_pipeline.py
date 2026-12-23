@@ -22,7 +22,7 @@ from app.models.schemas import ExtractionResult, JobResponse, ShiftImportOutcome
 from app.services.email_ingestor import EmailIngestor
 from app.services.shift_importer import ShiftImporter
 from app.utils.hashing import sha256_bytes
-from app.utils.parsers import extract_email_context
+from app.utils.parsers import resolve_identifier_by_priority
 
 logger = get_logger(__name__)
 
@@ -366,7 +366,7 @@ class ExtractionPipeline:
             extraction = extractor.extract(
                 doc,
                 filename=filename,
-                default_shift_type=shift_type_override or self._settings.DEFAULT_SHIFT_TYPE,
+                default_shift_type=shift_type_override,
             )
         else:
             rule = await self._find_matching_rule(
@@ -422,51 +422,64 @@ class ExtractionPipeline:
         prepared_items: list[_PreparedPdf],
         email_meta: dict[str, Any] | None = None,
     ) -> None:
-        """Propagate unambiguous store_code and report_date across email/batch sibling PDFs."""
-        email_ctx = extract_email_context(
-            subject=(email_meta or {}).get("subject"),
-            sender=(email_meta or {}).get("sender"),
-            recipients=(email_meta or {}).get("recipients"),
-        )
+        """Apply strict identification hierarchy (Subject -> Body -> Filename -> Inside PDF)
+        and propagate unambiguous store_code / report_date across sibling PDFs in a batch."""
+        subject = (email_meta or {}).get("subject")
+        body = (email_meta or {}).get("body")
+        recipients = (email_meta or {}).get("recipients")
 
-        store_codes = {
+        sibling_store_codes = {
             item.extraction.mapped_shift.store_code
             for item in prepared_items
             if item.extraction and item.extraction.mapped_shift.store_code
         }
-        if email_ctx["store_code"]:
-            store_codes.add(str(email_ctx["store_code"]))
+        unique_sibling_store = (
+            next(iter(sibling_store_codes)) if len(sibling_store_codes) == 1 else None
+        )
 
-        resolved_store_code = next(iter(store_codes)) if len(store_codes) == 1 else None
-
-        report_dates = {
+        sibling_dates = {
             item.extraction.mapped_shift.shift_date or item.extraction.report_date
             for item in prepared_items
             if item.extraction and (item.extraction.mapped_shift.shift_date or item.extraction.report_date)
         }
-        if not report_dates and email_ctx["report_date"]:
-            report_dates.add(email_ctx["report_date"])  # type: ignore[arg-type]
-
-        resolved_date = next(iter(report_dates)) if len(report_dates) == 1 else None
-        email_shift_type = email_ctx.get("shift_type")
+        unique_sibling_date = next(iter(sibling_dates)) if len(sibling_dates) == 1 else None
 
         for item in prepared_items:
             ext = item.extraction
             if not ext:
                 continue
-            if resolved_store_code and not ext.mapped_shift.store_code:
-                ext.mapped_shift.store_code = resolved_store_code
-                if not ext.store_code:
-                    ext.store_code = resolved_store_code
-                ext.warnings.append(
-                    f"Store code '{resolved_store_code}' inferred from sibling report/email context"
-                )
-            if resolved_date and not ext.mapped_shift.shift_date:
-                ext.mapped_shift.shift_date = resolved_date
-                if not ext.report_date:
-                    ext.report_date = resolved_date
-            if email_shift_type and not ext.mapped_shift.shift_type:
-                ext.mapped_shift.shift_type = email_shift_type  # type: ignore[assignment]
+
+            resolved = resolve_identifier_by_priority(
+                subject=subject,
+                body=body,
+                filename=item.filename,
+                pdf_store_code=ext.mapped_shift.store_code or ext.store_code,
+                pdf_shift_type=ext.mapped_shift.shift_type,
+                recipients=recipients,
+            )
+
+            resolved_store = resolved["store_code"] or unique_sibling_store
+            if resolved_store and resolved_store != ext.mapped_shift.store_code:
+                prev_code = ext.mapped_shift.store_code
+                ext.mapped_shift.store_code = resolved_store
+                if not ext.store_code or resolved["store_source"] in ("subject", "body", "filename"):
+                    ext.store_code = resolved_store
+                if not prev_code:
+                    source_label = resolved["store_source"] or "sibling report"
+                    ext.warnings.append(
+                        f"Store code '{resolved_store}' resolved from {source_label}"
+                    )
+
+            resolved_shift = resolved["shift_type"]
+            if resolved_shift:
+                ext.mapped_shift.shift_type = resolved_shift  # type: ignore[assignment]
+
+            # Keep PDF's own report date when present; otherwise fall back to Subject/Body/Filename/sibling
+            if not ext.mapped_shift.shift_date and not ext.report_date:
+                fallback_date = resolved["report_date"] or unique_sibling_date
+                if fallback_date:
+                    ext.mapped_shift.shift_date = fallback_date
+                    ext.report_date = fallback_date
 
     async def _finalize_prepared_pdf(
         self,
@@ -495,6 +508,8 @@ class ExtractionPipeline:
             shift_date_override=shift_date_override,
             shift_type_override=shift_type_override,
             email_subject=(email_meta or {}).get("subject"),
+            email_body=(email_meta or {}).get("body"),
+            filename=prepared.filename,
             dry_run=not auto_import,
             overwrite_submitted=overwrite_submitted,
         )
@@ -573,7 +588,7 @@ class ExtractionPipeline:
             persist_job=persist_job,
             email_meta=email_meta,
         )
-        if email_meta:
+        if email_meta or prepared.filename:
             self._enrich_batch_context([prepared], email_meta=email_meta)
 
         return await self._finalize_prepared_pdf(
@@ -701,6 +716,7 @@ class ExtractionPipeline:
                     "uid": msg.uid,
                     "message_id": msg.message_id,
                     "subject": msg.subject,
+                    "body": msg.body,
                     "sender": msg.sender,
                     "recipients": msg.recipients,
                     "received_at": msg.received_at,

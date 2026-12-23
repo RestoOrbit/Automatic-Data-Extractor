@@ -8,7 +8,11 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_app
-from tests.fixtures.pdf_factory import build_kitchen_speed_pdf, build_sales_and_labor_pdf
+from tests.fixtures.pdf_factory import (
+    build_hme_zoom_day_report_pdf,
+    build_kitchen_speed_pdf,
+    build_sales_and_labor_pdf,
+)
 
 
 def _make_test_app():
@@ -56,7 +60,7 @@ def test_upload_extract_dry_run_sales_and_kitchen_reports():
         mock_db.close = AsyncMock()
         app.state.db_pool = mock_db
 
-        # 1. Sales and Labor PDF dry-run upload
+        # 1. Sales and Labor PDF dry-run upload (daytime rows -> Shift 1)
         sales_pdf = build_sales_and_labor_pdf()
         res1 = client.post(
             "/api/v1/extract/upload",
@@ -68,10 +72,10 @@ def test_upload_extract_dry_run_sales_and_kitchen_reports():
         body1 = res1.json()["data"]
         assert body1["report_type"] == "sales_and_labor_by_hour"
         assert body1["extraction"]["mapped_shift"]["net_sales"] == 3754.12
-        assert body1["extraction"]["mapped_shift"]["labor_cost"] == 770.67
+        assert body1["extraction"]["mapped_shift"]["labor_cost"] == 770.66
         assert body1["shift_import"]["action"] == "dry_run"
 
-        # 2. Kitchen Speed of Service PDF batch dry-run upload
+        # 2. Kitchen Speed of Service PDF batch dry-run upload (Shift 1 -> Front Timer from FC Expo)
         kitchen_pdf = build_kitchen_speed_pdf()
         res2 = client.post(
             "/api/v1/extract/batch",
@@ -80,7 +84,7 @@ def test_upload_extract_dry_run_sales_and_kitchen_reports():
                 ("files", ("sales.pdf", sales_pdf, "application/pdf")),
                 ("files", ("kitchen.pdf", kitchen_pdf, "application/pdf")),
             ],
-            data={"auto_import": "false", "shift_type_override": "Shift 2"},
+            data={"auto_import": "false", "shift_type_override": "Shift 1"},
         )
         assert res2.status_code == 200
         batch_data = res2.json()["data"]
@@ -90,9 +94,26 @@ def test_upload_extract_dry_run_sales_and_kitchen_reports():
         assert sales_result["extraction"]["mapped_shift"]["store_code"] == "10912"
         kitchen_result = batch_data["results"][1]
         assert kitchen_result["report_type"] == "kitchen_speed_of_service_by_hour"
-        assert kitchen_result["extraction"]["mapped_shift"]["shift_minutes"] == 5
-        assert kitchen_result["extraction"]["mapped_shift"]["shift_seconds"] == 39
+        assert kitchen_result["extraction"]["mapped_shift"]["front_timer_minutes"] == 8
+        assert kitchen_result["extraction"]["mapped_shift"]["front_timer_seconds"] == 33
+        assert kitchen_result["extraction"]["mapped_shift"]["shift_minutes"] is None
         assert kitchen_result["extraction"]["store_code"] == "10912"
+
+        # 3. HME ZOOM Nitro Day Report dry-run upload
+        hme_pdf = build_hme_zoom_day_report_pdf(store_code="10912")
+        res3 = client.post(
+            "/api/v1/extract/upload",
+            headers={"Authorization": f"Bearer {token}"},
+            files={"file": ("122226_10912_Summary_DP_Evening Shift .pdf", hme_pdf, "application/pdf")},
+            data={"auto_import": "false"},
+        )
+        assert res3.status_code == 200
+        body3 = res3.json()["data"]
+        assert body3["report_type"] == "hme_zoom_nitro_day_report"
+        assert body3["extraction"]["mapped_shift"]["shift_minutes"] == 3
+        assert body3["extraction"]["mapped_shift"]["shift_seconds"] == 15
+        assert body3["extraction"]["mapped_shift"]["cars_over_430"] == 8
+        assert body3["extraction"]["mapped_shift"]["cars_over_430_total"] == 220
 
 
 def test_upload_rejects_non_pdf_payload():

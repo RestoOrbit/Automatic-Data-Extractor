@@ -1,6 +1,7 @@
 """Extractor for 'Sales and Labor Report by Hour' back-office PDFs."""
 
 import re
+from datetime import date
 from typing import Any
 
 from app.extractors.base import BaseReportExtractor
@@ -8,11 +9,14 @@ from app.extractors.pdf_reader import ParsedPdfDocument
 from app.models.schemas import ExtractionResult, MappedShiftFields
 from app.utils.parsers import (
     extract_store_header,
+    filter_rows_by_shift_window,
+    infer_shift_from_hourly_rows,
     parse_currency,
     parse_float,
     parse_int,
     parse_percent,
     parse_report_date,
+    parse_shift_window,
 )
 
 # Matches rows like:
@@ -51,8 +55,34 @@ _GENERATED_AT_RE = re.compile(
 )
 
 
+def compute_sales_labor_for_window(
+    hourly_rows: list[dict[str, Any]],
+    start_min: int,
+    end_min: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Sum Net Sales, Labor Dollars, Labor Hours, Guests, Orders strictly within [start_min, end_min)."""
+    matched_rows = filter_rows_by_shift_window(hourly_rows, start_min, end_min)
+    net_sales = round(sum(float(r.get("net_sales") or 0.0) for r in matched_rows), 2)
+    labor_cost = round(sum(float(r.get("labor_cost") or 0.0) for r in matched_rows), 2)
+    labor_hours = round(sum(float(r.get("labor_hours") or 0.0) for r in matched_rows), 2)
+    guests = sum(int(r.get("guests") or 0) for r in matched_rows)
+    orders = sum(int(r.get("orders") or 0) for r in matched_rows)
+    labor_percent = round((labor_cost / net_sales) * 100, 2) if net_sales > 0 else 0.0
+
+    shift_totals = {
+        "net_sales": net_sales,
+        "labor_cost": labor_cost,
+        "labor_hours": labor_hours,
+        "labor_percent": labor_percent,
+        "guests": guests,
+        "orders": orders,
+        "hours_included": [r.get("hour") for r in matched_rows],
+    }
+    return shift_totals, matched_rows
+
+
 class SalesAndLaborExtractor(BaseReportExtractor):
-    """Extracts total Net Sales, Labor Cost, Labor %, and hourly breakdown."""
+    """Extracts hourly Sales & Labor rows and aggregates strictly per configured shift timings."""
 
     report_type = "sales_and_labor_by_hour"
     report_title = "Sales and Labor Report by Hour"
@@ -69,7 +99,7 @@ class SalesAndLaborExtractor(BaseReportExtractor):
             score += 0.25
         if "labor percent" in text_lower:
             score += 0.05
-        return min(score, 1.0)
+        return round(min(score, 1.0), 4)
 
     def _extract_from_tables(self, doc: ParsedPdfDocument) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         totals: dict[str, Any] = {}
@@ -87,7 +117,7 @@ class SalesAndLaborExtractor(BaseReportExtractor):
                     header_idx = idx
                     for col_i, cell in enumerate(row):
                         key = cell.lower().strip()
-                        if "hour" == key or key.startswith("hour"):
+                        if key == "hour" or key.startswith("hour"):
                             col_map["hour"] = col_i
                         elif "net sales" in key:
                             col_map["net_sales"] = col_i
@@ -190,12 +220,14 @@ class SalesAndLaborExtractor(BaseReportExtractor):
         default_shift_type: str | None = None,
     ) -> ExtractionResult:
         store_code, store_name = extract_store_header(doc.full_text)
-        report_date = parse_report_date(doc.full_text)
+        report_date = parse_report_date(doc.full_text) or parse_report_date(
+            filename, allow_compact_mmddyy=True
+        )
         gen_match = _GENERATED_AT_RE.search(doc.full_text)
         generated_at_raw = gen_match.group(1).strip() if gen_match else None
 
         # Prefer layout line regex first (fast & immune to borderless column split quirks),
-        # then merge/fallback with pdfplumber table extraction.
+        # then fallback to pdfplumber table extraction.
         line_totals, line_hourly = self._extract_from_lines(doc)
         table_totals, table_hourly = self._extract_from_tables(doc)
 
@@ -203,24 +235,37 @@ class SalesAndLaborExtractor(BaseReportExtractor):
         hourly_rows = line_hourly or table_hourly
         warnings: list[str] = []
 
-        net_sales = totals.get("net_sales")
-        labor_cost = totals.get("labor_cost")
-        labor_percent = totals.get("labor_percent")
+        # Compute shift-window preview totals (ShiftImporter recomputes strictly using DB shift_schedule)
+        inferred_shift = infer_shift_from_hourly_rows(hourly_rows)
+        effective_shift = default_shift_type or inferred_shift or "Shift 2"
+        preview_date = report_date or date.today()
+        start_min, end_min, window_label = parse_shift_window(None, preview_date, effective_shift)
+
+        if hourly_rows:
+            shift_totals, _ = compute_sales_labor_for_window(hourly_rows, start_min, end_min)
+            net_sales = shift_totals["net_sales"]
+            labor_cost = shift_totals["labor_cost"]
+            labor_percent = shift_totals["labor_percent"]
+        else:
+            shift_totals = None
+            net_sales = totals.get("net_sales")
+            labor_cost = totals.get("labor_cost")
+            labor_percent = totals.get("labor_percent")
+            warnings.append(
+                "Could not extract hourly rows from Sales and Labor report; falling back to report Total"
+            )
 
         if net_sales is None:
-            warnings.append("Could not locate 'Total' Net Sales in Sales and Labor report")
+            warnings.append("Could not locate Net Sales in Sales and Labor report")
         if labor_cost is None:
-            warnings.append("Could not locate 'Total' Labor Dollars in Sales and Labor report")
-
-        if labor_percent is None and net_sales and labor_cost is not None and net_sales > 0:
-            labor_percent = round((labor_cost / net_sales) * 100, 2)
+            warnings.append("Could not locate Labor Dollars in Sales and Labor report")
 
         if store_code is None and store_name == "All DQ Locations":
             warnings.append(
                 "Report header specifies 'All DQ Locations' without a specific 5-digit store code"
             )
 
-        confidence = 0.98 if (net_sales is not None and labor_cost is not None) else 0.55
+        confidence = 0.98 if (hourly_rows or (net_sales is not None and labor_cost is not None)) else 0.55
 
         return ExtractionResult(
             report_type=self.report_type,
@@ -232,13 +277,16 @@ class SalesAndLaborExtractor(BaseReportExtractor):
             generated_at_raw=generated_at_raw,
             extracted_data={
                 "totals": totals,
+                "shift_totals_preview": shift_totals,
+                "shift_window_preview": window_label,
                 "hourly_rows": hourly_rows,
             },
             mapped_shift=MappedShiftFields(
                 store_code=store_code,
                 store_name_hint=store_name,
                 shift_date=report_date,
-                shift_type=default_shift_type,  # type: ignore[arg-type]
+                # Leave shift_type=None so pipeline applies Subject -> Body -> Filename -> PDF -> full-day=Shift 2
+                shift_type=None,
                 net_sales=net_sales,
                 labor_cost=labor_cost,
                 labor_percent=labor_percent,

@@ -1,7 +1,6 @@
 """Atomic selective importer that merges extracted PDF metrics into daily_shifts."""
 
 import json
-import re
 from datetime import date, timedelta
 from typing import Any, Literal
 from uuid import UUID
@@ -9,16 +8,27 @@ from uuid import UUID
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.db.pool import DatabasePool
+from app.extractors.kitchen_speed_extractor import compute_front_timer_for_window
+from app.extractors.sales_labor_extractor import compute_sales_labor_for_window
 from app.models.schemas import ExtractionResult, ShiftImportOutcome
+from app.utils.parsers import (
+    extract_shift_type_from_text,
+    extract_store_code_from_text,
+    get_front_timer_column_for_store,
+    infer_shift_from_hourly_rows,
+    parse_front_timer_column_map,
+    parse_shift_window,
+)
 
 logger = get_logger(__name__)
 
 _DEFAULT_SERVICE_METRICS = {
-    "peakMinutes": 15,
-    "peakSeconds": 0,
+    "carsOver430": 0,
+    "carsOver430Total": 0,
+    "frontTimerMinutes": 15,
+    "frontTimerSeconds": 0,
     "shiftMinutes": 15,
     "shiftSeconds": 0,
-    "perfectTimeSeconds": 15,
 }
 
 
@@ -28,20 +38,8 @@ def resolve_shift_timing(
     shift_type: str,
 ) -> str:
     """Resolve dynamic shift window string matching RestoOrbit backend conventions."""
-    is_shift_1 = shift_type == "Shift 1"
-    default_timing = "8:00 AM – 4:00 PM" if is_shift_1 else "4:00 PM – 12:00 AM"
-    if not shift_schedule or not isinstance(shift_schedule, dict):
-        return default_timing
-
-    day_key = shift_date.strftime("%A").lower()
-    day_cfg = shift_schedule.get(day_key)
-    if not isinstance(day_cfg, dict):
-        return default_timing
-
-    shift_cfg = day_cfg.get("shift1" if is_shift_1 else "shift2")
-    if isinstance(shift_cfg, dict) and shift_cfg.get("from") and shift_cfg.get("to"):
-        return f"{shift_cfg['from']} – {shift_cfg['to']}"
-    return default_timing
+    _, _, label = parse_shift_window(shift_schedule, shift_date, shift_type)
+    return label
 
 
 def infer_shift_type(
@@ -49,22 +47,108 @@ def infer_shift_type(
     email_subject: str | None,
     mapped_shift_type: Literal["Shift 1", "Shift 2"] | None,
     default_shift_type: Literal["Shift 1", "Shift 2"],
+    *,
+    email_body: str | None = None,
+    filename: str | None = None,
+    hourly_rows: list[dict[str, Any]] | None = None,
+    shift2_start_min: int = 960,
 ) -> Literal["Shift 1", "Shift 2"]:
-    """Determine target Shift 1 vs Shift 2 from explicit override, subject hints, or default."""
+    """Determine Shift 1 vs Shift 2 following strict priority:
+    1. Explicit API override
+    2. Email Subject
+    3. Email Body
+    4. PDF Filename / Title
+    5. Inside PDF explicit hint (mapped_shift_type)
+    6. Hourly row span (full-day / >= Shift 2 start -> Shift 2; daytime only -> Shift 1)
+    7. Configured default_shift_type
+    """
     if explicit_override:
         return explicit_override
 
-    if email_subject:
-        subj = email_subject.lower()
-        if re.search(r"\bshift\s*1\b", subj) or re.search(r"\bam\s+shift\b", subj):
-            return "Shift 1"
-        if re.search(r"\bshift\s*2\b", subj) or re.search(r"\bpm\s+shift\b", subj):
-            return "Shift 2"
+    for candidate in (email_subject, email_body, filename):
+        detected = extract_shift_type_from_text(candidate)
+        if detected in ("Shift 1", "Shift 2"):
+            return detected  # type: ignore[return-value]
 
-    if mapped_shift_type:
+    if mapped_shift_type in ("Shift 1", "Shift 2"):
         return mapped_shift_type
 
+    if hourly_rows:
+        inferred = infer_shift_from_hourly_rows(hourly_rows, shift2_start_min=shift2_start_min)
+        if inferred in ("Shift 1", "Shift 2"):
+            return inferred  # type: ignore[return-value]
+
     return default_shift_type
+
+
+def recompute_extraction_for_store_schedule(
+    extraction: ExtractionResult,
+    *,
+    store_code: str | None,
+    shift_schedule: dict[str, Any] | None,
+    target_date: date,
+    target_shift: str,
+    front_timer_col_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Recompute shift-scoped metrics strictly against the store's configured shift_schedule.
+
+    Returns a dictionary of window metadata recorded for audit logging.
+    """
+    hourly_rows = extraction.extracted_data.get("hourly_rows")
+    if not isinstance(hourly_rows, list) or not hourly_rows:
+        return {}
+
+    start_min, end_min, window_label = parse_shift_window(shift_schedule, target_date, target_shift)
+
+    if extraction.report_type == "sales_and_labor_by_hour":
+        shift_totals, matched_rows = compute_sales_labor_for_window(hourly_rows, start_min, end_min)
+        extraction.mapped_shift.net_sales = shift_totals["net_sales"]
+        extraction.mapped_shift.labor_cost = shift_totals["labor_cost"]
+        extraction.mapped_shift.labor_percent = shift_totals["labor_percent"]
+        extraction.extracted_data["applied_shift_window"] = window_label
+        extraction.extracted_data["applied_shift_type"] = target_shift
+        extraction.extracted_data["applied_shift_totals"] = shift_totals
+        if not matched_rows:
+            extraction.warnings.append(
+                f"No hourly rows matched {target_shift} window ({window_label})"
+            )
+        return {
+            "shift_window": window_label,
+            "rows_matched": len(matched_rows),
+        }
+
+    if extraction.report_type == "kitchen_speed_of_service_by_hour":
+        target_col = get_front_timer_column_for_store(store_code, custom_map=front_timer_col_map)
+        avg_dur, matched_rows, resolved_col = compute_front_timer_for_window(
+            hourly_rows,
+            target_col,
+            start_min,
+            end_min,
+            exclude_zero=True,
+        )
+        extraction.extracted_data["front_timer_column"] = resolved_col
+        extraction.extracted_data["applied_shift_window"] = window_label
+        extraction.extracted_data["applied_shift_type"] = target_shift
+        extraction.extracted_data["applied_shift_rows_count"] = len(matched_rows)
+        extraction.extracted_data["front_timer_shift_average"] = (
+            avg_dur.model_dump() if avg_dur else None
+        )
+        if avg_dur is not None:
+            extraction.mapped_shift.front_timer_minutes = avg_dur.minutes
+            extraction.mapped_shift.front_timer_seconds = avg_dur.seconds
+        else:
+            extraction.mapped_shift.front_timer_minutes = None
+            extraction.mapped_shift.front_timer_seconds = None
+            extraction.warnings.append(
+                f"No non-zero '{resolved_col}' durations found in {target_shift} window ({window_label})"
+            )
+        return {
+            "shift_window": window_label,
+            "front_timer_column": resolved_col,
+            "rows_matched": len(matched_rows),
+        }
+
+    return {}
 
 
 class ShiftImporter:
@@ -74,6 +158,9 @@ class ShiftImporter:
         self._db = db_pool
         self._settings = settings
         self._has_last_hour_sales_col: bool | None = None
+        self._front_timer_col_map = parse_front_timer_column_map(
+            getattr(settings, "STORE_FRONT_TIMER_COLUMNS", None)
+        )
 
     async def _supports_last_hour_sales(self, conn: Any) -> bool:
         """Check once whether daily_shifts.last_hour_sales column exists."""
@@ -254,10 +341,18 @@ class ShiftImporter:
             updates["pulled_cars"] = int(mapped.pulled_cars)
 
         service_patch: dict[str, int] = {}
+        if mapped.front_timer_minutes is not None:
+            service_patch["frontTimerMinutes"] = int(mapped.front_timer_minutes)
+        if mapped.front_timer_seconds is not None:
+            service_patch["frontTimerSeconds"] = int(mapped.front_timer_seconds)
         if mapped.shift_minutes is not None:
             service_patch["shiftMinutes"] = int(mapped.shift_minutes)
         if mapped.shift_seconds is not None:
             service_patch["shiftSeconds"] = int(mapped.shift_seconds)
+        if mapped.cars_over_430 is not None:
+            service_patch["carsOver430"] = int(mapped.cars_over_430)
+        if mapped.cars_over_430_total is not None:
+            service_patch["carsOver430Total"] = int(mapped.cars_over_430_total)
         if mapped.peak_minutes is not None:
             service_patch["peakMinutes"] = int(mapped.peak_minutes)
         if mapped.peak_seconds is not None:
@@ -287,20 +382,40 @@ class ShiftImporter:
         shift_date_override: date | None = None,
         shift_type_override: Literal["Shift 1", "Shift 2"] | None = None,
         email_subject: str | None = None,
+        email_body: str | None = None,
+        filename: str | None = None,
         dry_run: bool = False,
         overwrite_submitted: bool | None = None,
     ) -> ShiftImportOutcome:
         """Upsert or selectively patch daily_shifts without clobbering existing drawer/safe data."""
         target_date = shift_date_override or extraction.mapped_shift.shift_date or extraction.report_date
+        hourly_rows = extraction.extracted_data.get("hourly_rows")
+
+        # Strict Subject -> Body -> Filename -> PDF store code resolution
+        resolved_store_code = (
+            extract_store_code_from_text(email_subject, allow_bare_five_digit=True)
+            or extract_store_code_from_text(email_body, allow_bare_five_digit=False)
+            or extract_store_code_from_text(filename, allow_bare_five_digit=True)
+            or extraction.mapped_shift.store_code
+            or extraction.store_code
+        )
+        if resolved_store_code and not extraction.mapped_shift.store_code:
+            extraction.mapped_shift.store_code = resolved_store_code
+            if not extraction.store_code:
+                extraction.store_code = resolved_store_code
+
         target_shift = infer_shift_type(
             shift_type_override,
             email_subject,
             extraction.mapped_shift.shift_type,
             self._settings.DEFAULT_SHIFT_TYPE,
+            email_body=email_body,
+            filename=filename,
+            hourly_rows=hourly_rows if isinstance(hourly_rows, list) else None,
         )
-        selective_updates = self.build_selective_updates(extraction)
 
         if target_date is None:
+            selective_updates = self.build_selective_updates(extraction)
             return ShiftImportOutcome(
                 imported=False,
                 action="skipped_no_store",
@@ -310,6 +425,16 @@ class ShiftImporter:
             )
 
         if dry_run:
+            # Ensure dry-run preview reflects the resolved store_code & shift_type even without DB
+            recompute_extraction_for_store_schedule(
+                extraction,
+                store_code=resolved_store_code,
+                shift_schedule=None,
+                target_date=target_date,
+                target_shift=target_shift,
+                front_timer_col_map=self._front_timer_col_map,
+            )
+            selective_updates = self.build_selective_updates(extraction)
             return ShiftImportOutcome(
                 imported=False,
                 action="dry_run",
@@ -330,11 +455,12 @@ class ShiftImporter:
                 conn,
                 organization_id=organization_id,
                 store_id_override=store_id_override,
-                store_code=extraction.mapped_shift.store_code,
+                store_code=resolved_store_code,
                 store_name_hint=extraction.mapped_shift.store_name_hint,
             )
 
             if not store:
+                selective_updates = self.build_selective_updates(extraction)
                 return ShiftImportOutcome(
                     imported=False,
                     action="skipped_no_store",
@@ -343,7 +469,7 @@ class ShiftImporter:
                     updated_fields=selective_updates,
                     message=(
                         f"Could not uniquely resolve RestoOrbit store "
-                        f"(code={extraction.mapped_shift.store_code!r}, "
+                        f"(code={resolved_store_code!r}, "
                         f"hint={extraction.mapped_shift.store_name_hint!r}). "
                         "Provide store_id_override or configure single-store mapping."
                     ),
@@ -351,6 +477,32 @@ class ShiftImporter:
 
             store_id = str(store["id"])
             org_id = str(store["organization_id"])
+            store_schedule = store.get("shift_schedule")
+            store_db_code = store.get("code") or resolved_store_code
+
+            # Re-infer shift if no explicit hint was present, using the store's actual Shift 2 start time
+            s2_start_min, _, _ = parse_shift_window(store_schedule, target_date, "Shift 2")
+            target_shift = infer_shift_type(
+                shift_type_override,
+                email_subject,
+                extraction.mapped_shift.shift_type,
+                self._settings.DEFAULT_SHIFT_TYPE,
+                email_body=email_body,
+                filename=filename,
+                hourly_rows=hourly_rows if isinstance(hourly_rows, list) else None,
+                shift2_start_min=s2_start_min,
+            )
+
+            # Recompute shift-window totals & Front Timer strictly using the store's configured shift_schedule
+            recompute_extraction_for_store_schedule(
+                extraction,
+                store_code=store_db_code,
+                shift_schedule=store_schedule,
+                target_date=target_date,
+                target_shift=target_shift,
+                front_timer_col_map=self._front_timer_col_map,
+            )
+            selective_updates = self.build_selective_updates(extraction)
 
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -482,9 +634,7 @@ class ShiftImporter:
                 prior_baseline = await self._get_prior_safe_baseline(
                     conn, store_id, target_date, target_shift
                 )
-                shift_time = resolve_shift_timing(
-                    store.get("shift_schedule"), target_date, target_shift
-                )
+                shift_time = resolve_shift_timing(store_schedule, target_date, target_shift)
                 net_sales = selective_updates.get("net_sales", 0.0)
                 labor_cost = selective_updates.get("labor_cost", 0.0)
                 labor_percent = (

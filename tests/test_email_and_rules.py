@@ -14,7 +14,11 @@ from app.models.schemas import ExtractionResult, MappedShiftFields
 from app.services.email_ingestor import EmailIngestor
 from app.services.extraction_pipeline import ExtractionPipeline
 from app.services.shift_importer import ShiftImporter
-from tests.fixtures.pdf_factory import build_kitchen_speed_pdf, build_sales_and_labor_pdf
+from tests.fixtures.pdf_factory import (
+    build_hme_zoom_day_report_pdf,
+    build_kitchen_speed_pdf,
+    build_sales_and_labor_pdf,
+)
 
 
 def test_generic_rule_extractor_selects_custom_fields():
@@ -356,3 +360,73 @@ async def test_shift_importer_skips_submitted_shift_by_default():
     assert outcome.imported is False
     assert outcome.action == "skipped_submitted"
     assert outcome.daily_shift_id == fake_existing_shift["id"]
+
+
+@pytest.mark.asyncio
+async def test_hme_zoom_email_uses_subject_then_body_then_filename_hierarchy():
+    settings = Settings(
+        ENV="test",
+        IMAP_ENABLED=True,
+        IMAP_USER="reports@restoorbit.com",
+        IMAP_PASSWORD="app-password",
+        IMAP_SENDER_FILTER="noreply@parpos.com, zoom@hmeqsr.com",
+        IMAP_MOVE_PROCESSED_FOLDER="",
+    )
+
+    def _make_hme_email(daypart_num: int, filename: str) -> bytes:
+        msg = EmailMessage()
+        msg["Subject"] = "HME ZOOM Nitro: Summary Daypart Report for DQ Metter #43246"
+        msg["From"] = "HME ZOOM Nitro <zoom@hmeqsr.com>"
+        msg.set_content(f"Please see the attached PDF for the Summary report by Daypart {daypart_num}.")
+        msg.add_attachment(
+            build_hme_zoom_day_report_pdf(store_code="43246"),
+            maintype="application",
+            subtype="pdf",
+            filename=filename,
+        )
+        return msg.as_bytes()
+
+    raw_dp1 = _make_hme_email(1, "122226_43246_Summary_DP_Morning Shift.pdf")
+    raw_dp2 = _make_hme_email(2, "122226_43246_Summary_DP_Evening Shift .pdf")
+
+    class HmeImapClient:
+        def select(self, mailbox, readonly=False):
+            return "OK", [b"1"]
+
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b"10 11"]
+            if command == "fetch":
+                mapping = {b"10": raw_dp1, b"11": raw_dp2}
+                return "OK", [(b"fetch", mapping[args[0]])]
+            return "OK", []
+
+        def close(self):
+            return "OK", []
+
+        def logout(self):
+            return "BYE", []
+
+    ingestor = EmailIngestor(settings)
+    ingestor._connect = MagicMock(return_value=HmeImapClient())  # type: ignore[method-assign]
+
+    pipeline = ExtractionPipeline(MagicMock(), settings)
+    pipeline._find_duplicate_job = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    recorded_jobs: list[dict] = []
+
+    async def _capture_job(**kwargs):
+        recorded_jobs.append(kwargs)
+        return uuid4()
+
+    pipeline._record_job = _capture_job  # type: ignore[method-assign]
+
+    summary = await pipeline.poll_and_process_inbox(ingestor, auto_import=False)
+    assert summary["messages_scanned"] == 2
+    assert summary["pdfs_processed"] == 2
+    assert summary["pdfs_failed"] == 0
+    assert [j["shift_type"] for j in recorded_jobs] == ["Shift 1", "Shift 2"]
+    assert all(j["mapped_shift_payload"]["store_code"] == "43246" for j in recorded_jobs)
+    assert all(j["mapped_shift_payload"]["shift_minutes"] == 3 for j in recorded_jobs)
+    assert all(j["mapped_shift_payload"]["shift_seconds"] == 15 for j in recorded_jobs)
+    assert all(j["mapped_shift_payload"]["cars_over_430"] == 8 for j in recorded_jobs)
+    assert all(j["mapped_shift_payload"]["cars_over_430_total"] == 220 for j in recorded_jobs)

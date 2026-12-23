@@ -2,7 +2,9 @@
 
 import asyncio
 import email
+import html
 import imaplib
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.header import decode_header
@@ -12,6 +14,10 @@ from app.core.config import Settings
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+_MAX_BODY_CHARS = 20_000
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 @dataclass
@@ -25,15 +31,58 @@ class EmailPdfAttachment:
 
 @dataclass
 class IngestedEmailMessage:
-    """Email envelope metadata along with its extracted PDF attachments."""
+    """Email envelope metadata along with its plain-text body and PDF attachments."""
 
     uid: str
     message_id: str | None
     subject: str
     sender: str
     received_at: datetime | None
+    body: str = ""
     recipients: list[str] = field(default_factory=list)
     attachments: list[EmailPdfAttachment] = field(default_factory=list)
+
+
+def _html_to_text(raw_html: str) -> str:
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", raw_html)
+    cleaned = re.sub(r"<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = html.unescape(cleaned)
+    return "\n".join(" ".join(line.split()) for line in cleaned.splitlines() if line.strip())
+
+
+def _extract_email_body(msg: email.message.Message) -> str:
+    """Extract plain-text body (preferring text/plain, falling back to stripped text/html)."""
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disposition = (part.get("Content-Disposition") or "").lower()
+        if "attachment" in disposition:
+            continue
+        content_type = (part.get_content_type() or "").lower()
+        if content_type not in ("text/plain", "text/html"):
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        decoded = payload.decode(charset, errors="replace")
+        if content_type == "text/plain":
+            plain_parts.append(decoded)
+        else:
+            html_parts.append(decoded)
+
+    if plain_parts:
+        text = "\n".join(plain_parts).strip()
+    elif html_parts:
+        text = _html_to_text("\n".join(html_parts))
+    else:
+        text = ""
+
+    return text[:_MAX_BODY_CHARS]
 
 
 def _decode_mime_header(raw_value: str | None) -> str:
@@ -165,6 +214,8 @@ class EmailIngestor:
                             )
                         )
 
+                body = _extract_email_body(msg)
+
                 if attachments:
                     results.append(
                         IngestedEmailMessage(
@@ -173,6 +224,7 @@ class EmailIngestor:
                             subject=subject,
                             sender=sender,
                             received_at=received_at,
+                            body=body,
                             recipients=recipients,
                             attachments=attachments,
                         )
