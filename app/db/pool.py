@@ -2,9 +2,10 @@
 
 import asyncio
 import queue
+import ssl
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import pg8000.dbapi
 
@@ -15,15 +16,24 @@ logger = get_logger(__name__)
 
 
 def parse_postgres_dsn(database_url: str) -> dict[str, Any]:
-    """Parse a PostgreSQL connection URL into pg8000 keyword arguments."""
+    """Parse a PostgreSQL connection URL into pg8000 keyword arguments with SSL/TLS support (Neon, Render, RDS)."""
     parsed = urlparse(database_url)
-    return {
-        "host": parsed.hostname or "localhost",
+    host = parsed.hostname or "localhost"
+    kwargs: dict[str, Any] = {
+        "host": host,
         "port": parsed.port or 5432,
         "user": unquote(parsed.username or "postgres"),
         "password": unquote(parsed.password or ""),
         "database": (parsed.path or "/postgres").lstrip("/"),
     }
+
+    query_params = parse_qs(parsed.query)
+    sslmode = (query_params.get("sslmode") or [""])[0].strip().lower()
+    # Enable TLS when sslmode requests it or when connecting to managed TLS hosts like Neon
+    if sslmode in ("require", "verify-ca", "verify-full", "prefer") or host.endswith(".neon.tech"):
+        kwargs["ssl_context"] = ssl.create_default_context()
+
+    return kwargs
 
 
 class AsyncDictCursor:
