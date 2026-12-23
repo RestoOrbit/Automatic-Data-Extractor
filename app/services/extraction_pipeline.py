@@ -19,6 +19,7 @@ from app.extractors import (
 )
 from app.extractors.pdf_reader import ParsedPdfDocument, read_pdf_document
 from app.models.schemas import ExtractionResult, JobResponse, ShiftImportOutcome
+from app.services.audit_logger import ExtractionAuditLogger
 from app.services.email_ingestor import EmailIngestor
 from app.services.shift_importer import ShiftImporter
 from app.utils.hashing import sha256_bytes
@@ -53,6 +54,11 @@ class ExtractionPipeline:
         self._registry = registry or build_default_registry()
         self._generic_extractor = GenericRuleExtractor()
         self._shift_importer = ShiftImporter(db_pool, settings)
+        self._audit_logger = ExtractionAuditLogger(settings)
+
+    @property
+    def audit_log_path(self) -> str:
+        return str(self._audit_logger.log_path)
 
     @property
     def registry(self) -> ReportExtractorRegistry:
@@ -326,6 +332,25 @@ class ExtractionPipeline:
             dup = await self._find_duplicate_job(digest)
             if dup:
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
+                dup_msg = "Skipped duplicate PDF already processed with identical SHA-256"
+                self._audit_logger.record_job(
+                    job_id=dup["id"],
+                    source_type=source_type,
+                    status="skipped_duplicate",
+                    import_action="skipped_duplicate",
+                    import_message=dup_msg,
+                    filename=filename,
+                    file_sha256=digest,
+                    file_size_bytes=len(pdf_bytes),
+                    report_type=dup["report_type"],
+                    shift_type=dup.get("shift_type"),
+                    report_date=dup.get("report_date"),
+                    target_daily_shift_id=dup.get("target_daily_shift_id"),
+                    email_meta=email_meta,
+                    extracted_data=dup.get("extracted_data") or {},
+                    mapped_shift=dup.get("mapped_shift_payload") or {},
+                    processing_ms=elapsed_ms,
+                )
                 return _PreparedPdf(
                     filename=filename,
                     pdf_bytes=pdf_bytes,
@@ -353,7 +378,7 @@ class ExtractionPipeline:
                             store_id=dup.get("store_id"),
                             shift_date=dup.get("report_date"),
                             shift_type=dup.get("shift_type"),
-                            message="Skipped duplicate PDF already processed with identical SHA-256",
+                            message=dup_msg,
                         ),
                     ),
                 )
@@ -385,8 +410,10 @@ class ExtractionPipeline:
 
         if extraction is None:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
+            err_msg = "Unrecognized PDF report format"
+            failed_job_id: UUID | None = None
             if persist_job:
-                await self._record_job(
+                failed_job_id = await self._record_job(
                     organization_id=organization_id,
                     store_id=store_id_override,
                     source_type=source_type,
@@ -401,10 +428,23 @@ class ExtractionPipeline:
                     mapped_shift_payload={},
                     target_daily_shift_id=None,
                     warnings=[],
-                    error_message="Unrecognized PDF report format",
+                    error_message=err_msg,
                     processing_ms=elapsed_ms,
                     email_meta=email_meta,
                 )
+            self._audit_logger.record_job(
+                job_id=failed_job_id,
+                source_type=source_type,
+                status="failed",
+                filename=filename,
+                file_sha256=digest,
+                file_size_bytes=len(pdf_bytes),
+                report_type="unknown",
+                shift_type=shift_type_override,
+                email_meta=email_meta,
+                error_message=err_msg,
+                processing_ms=elapsed_ms,
+            )
             raise UnsupportedReportError(
                 f"PDF '{filename}' did not match any built-in report extractor or active rule"
             )
@@ -459,6 +499,10 @@ class ExtractionPipeline:
             )
 
             resolved_store = resolved["store_code"] or unique_sibling_store
+            if resolved_store:
+                ext.extracted_data["store_matched_via"] = (
+                    resolved["store_source"] if resolved["store_code"] else "sibling_report"
+                )
             if resolved_store and resolved_store != ext.mapped_shift.store_code:
                 prev_code = ext.mapped_shift.store_code
                 ext.mapped_shift.store_code = resolved_store
@@ -473,6 +517,7 @@ class ExtractionPipeline:
             resolved_shift = resolved["shift_type"]
             if resolved_shift:
                 ext.mapped_shift.shift_type = resolved_shift  # type: ignore[assignment]
+                ext.extracted_data["shift_matched_via"] = resolved["shift_source"]
 
             # Keep PDF's own report date when present; otherwise fall back to Subject/Body/Filename/sibling
             if not ext.mapped_shift.shift_date and not ext.report_date:
@@ -539,6 +584,36 @@ class ExtractionPipeline:
                 email_meta=email_meta,
             )
 
+        self._audit_logger.record_job(
+            job_id=job_id,
+            source_type=source_type,
+            status=job_status,
+            import_action=shift_outcome.action if shift_outcome else None,
+            import_message=shift_outcome.message if shift_outcome else None,
+            filename=prepared.filename,
+            file_sha256=prepared.digest,
+            file_size_bytes=len(prepared.pdf_bytes),
+            report_type=extraction.report_type,
+            report_title=extraction.report_title,
+            store_code=extraction.mapped_shift.store_code or extraction.store_code,
+            store_name=(shift_outcome.store_name if shift_outcome and shift_outcome.store_name else extraction.store_name),
+            store_source=extraction.extracted_data.get("store_matched_via"),
+            shift_type=shift_outcome.shift_type if shift_outcome else extraction.mapped_shift.shift_type,
+            shift_source=(
+                "override"
+                if shift_type_override
+                else extraction.extracted_data.get("shift_matched_via")
+            ),
+            shift_window=extraction.extracted_data.get("applied_shift_window"),
+            report_date=shift_outcome.shift_date if shift_outcome else extraction.report_date,
+            target_daily_shift_id=shift_outcome.daily_shift_id if shift_outcome else None,
+            email_meta=email_meta,
+            extracted_data=extraction.extracted_data,
+            mapped_shift=extraction.mapped_shift.model_dump(mode="json"),
+            warnings=extraction.warnings,
+            processing_ms=elapsed_ms,
+        )
+
         logger.info(
             "pdf_processed",
             filename=prepared.filename,
@@ -546,6 +621,10 @@ class ExtractionPipeline:
             status=job_status,
             processing_ms=elapsed_ms,
             imported=shift_outcome.imported if shift_outcome else False,
+            store_code=extraction.mapped_shift.store_code or extraction.store_code,
+            shift_type=shift_outcome.shift_type if shift_outcome else extraction.mapped_shift.shift_type,
+            email_sender=(email_meta or {}).get("sender"),
+            email_subject=(email_meta or {}).get("subject"),
         )
 
         return JobResponse(
@@ -671,6 +750,40 @@ class ExtractionPipeline:
                 results.append(job)
             except Exception as exc:
                 logger.error("batch_pdf_import_failed", filename=prepared.filename, error=str(exc))
+                self._audit_logger.record_job(
+                    job_id=None,
+                    source_type=source_type,
+                    status="failed",
+                    filename=prepared.filename,
+                    file_sha256=prepared.digest,
+                    file_size_bytes=len(prepared.pdf_bytes),
+                    report_type=prepared.extraction.report_type if prepared.extraction else "unknown",
+                    report_title=prepared.extraction.report_title if prepared.extraction else None,
+                    store_code=(
+                        prepared.extraction.mapped_shift.store_code
+                        if prepared.extraction
+                        else None
+                    ),
+                    shift_type=(
+                        prepared.extraction.mapped_shift.shift_type
+                        if prepared.extraction
+                        else shift_type_override
+                    ),
+                    report_date=(
+                        prepared.extraction.report_date if prepared.extraction else shift_date_override
+                    ),
+                    email_meta=email_meta,
+                    extracted_data=(
+                        prepared.extraction.extracted_data if prepared.extraction else {}
+                    ),
+                    mapped_shift=(
+                        prepared.extraction.mapped_shift.model_dump(mode="json")
+                        if prepared.extraction
+                        else {}
+                    ),
+                    error_message=str(exc),
+                    processing_ms=int((time.perf_counter() - prepared.started_perf) * 1000),
+                )
                 errors.append({"filename": prepared.filename, "error": str(exc)})
 
         return results, errors

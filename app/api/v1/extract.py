@@ -5,12 +5,15 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi.responses import PlainTextResponse
 
 from app.api.deps import get_auth_context, get_db_pool, get_pipeline, require_manager_or_above
+from app.core.config import Settings, get_settings
 from app.core.exceptions import NotFoundError
 from app.core.security import AuthContext
 from app.db.pool import DatabasePool
 from app.models.schemas import ExtractionJobListItem, JobResponse
+from app.services.audit_logger import build_audit_record_from_db_row, format_audit_entry
 from app.services.extraction_pipeline import ExtractionPipeline
 
 router = APIRouter(prefix="/extract", tags=["PDF Extraction"])
@@ -147,6 +150,92 @@ async def list_extraction_jobs(
 
     items = [ExtractionJobListItem.model_validate(r).model_dump(mode="json") for r in rows]
     return {"success": True, "data": items}
+
+
+@router.get("/audit-logs", response_model=None)
+async def get_extraction_audit_logs(
+    store_code: str | None = Query(default=None, description="Filter by store code (e.g. 10912)"),
+    shift_type: Literal["Shift 1", "Shift 2"] | None = Query(default=None),
+    report_type: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    start_date: date | None = Query(default=None, description="Filter by business/report date >="),
+    end_date: date | None = Query(default=None, description="Filter by business/report date <="),
+    search: str | None = Query(default=None, description="Search filename, email subject, or sender"),
+    output_format: Literal["json", "text"] = Query(default="json", alias="format"),
+    limit: int = Query(default=50, ge=1, le=200),
+    auth: AuthContext = Depends(get_auth_context),
+    db_pool: DatabasePool = Depends(get_db_pool),
+    settings: Settings = Depends(get_settings),
+):
+    """Return a clean, human-readable audit log showing which data came from which PDF, email, and time."""
+    clauses: list[str] = ["1=1"]
+    params: list = []
+
+    if auth.organization_id and auth.role.lower() != "system":
+        clauses.append("(j.organization_id IS NULL OR j.organization_id = %s)")
+        params.append(auth.organization_id)
+    if store_code:
+        clauses.append("(s.code = %s OR j.mapped_shift_payload->>'store_code' = %s)")
+        params.extend([store_code.strip(), store_code.strip()])
+    if shift_type:
+        clauses.append("j.shift_type = %s")
+        params.append(shift_type)
+    if report_type:
+        clauses.append("j.report_type = %s")
+        params.append(report_type)
+    if status_filter:
+        clauses.append("j.status = %s")
+        params.append(status_filter)
+    if start_date:
+        clauses.append("j.report_date >= %s")
+        params.append(start_date)
+    if end_date:
+        clauses.append("j.report_date <= %s")
+        params.append(end_date)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        clauses.append(
+            "(j.filename ILIKE %s OR j.email_subject ILIKE %s OR j.email_sender ILIKE %s)"
+        )
+        params.extend([pattern, pattern, pattern])
+
+    params.append(limit)
+    sql = f"""
+        SELECT j.id, j.source_type, j.filename, j.file_sha256, j.file_size_bytes,
+               j.report_type, j.report_date, j.shift_type, j.status,
+               j.email_message_id, j.email_uid, j.email_subject, j.email_sender, j.email_received_at,
+               j.extracted_data, j.mapped_shift_payload, j.target_daily_shift_id,
+               j.warnings, j.error_message, j.processing_ms, j.created_at,
+               s.code AS store_code, s.name AS store_name
+        FROM extractor_jobs j
+        LEFT JOIN stores s ON s.id = j.store_id
+        WHERE {' AND '.join(clauses)}
+        ORDER BY j.created_at DESC
+        LIMIT %s
+    """
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(sql, tuple(params))
+            rows = await cur.fetchall()
+
+    records = [
+        build_audit_record_from_db_row(r, tz_name=settings.AUDIT_LOG_TIMEZONE)
+        for r in rows
+    ]
+
+    if output_format == "text":
+        body = "\n\n".join(format_audit_entry(rec) for rec in records) or "No extraction audit records found."
+        return PlainTextResponse(
+            content=body,
+            headers={"Content-Disposition": 'inline; filename="extraction_audit.log"'},
+        )
+
+    return {
+        "success": True,
+        "count": len(records),
+        "log_file": settings.AUDIT_LOG_FILE,
+        "data": records,
+    }
 
 
 @router.get("/jobs/{job_id}")

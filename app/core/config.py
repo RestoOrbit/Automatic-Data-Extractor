@@ -72,6 +72,13 @@ class Settings(BaseSettings):
         '{"10912":"fc_expo","43246":"fc_expo","13129":"dt_expeditor"}'
     )
 
+    # Human-readable Extraction Audit Log
+    AUDIT_LOG_ENABLED: bool = True
+    AUDIT_LOG_FILE: str = "logs/extraction_audit.log"
+    AUDIT_LOG_MAX_BYTES: int = Field(default=10 * 1024 * 1024, ge=65536, le=200 * 1024 * 1024)
+    AUDIT_LOG_BACKUP_COUNT: int = Field(default=10, ge=1, le=50)
+    AUDIT_LOG_TIMEZONE: str = "America/New_York"
+
     @field_validator("CORS_ORIGINS")
     @classmethod
     def normalize_cors(cls, value: str) -> str:
