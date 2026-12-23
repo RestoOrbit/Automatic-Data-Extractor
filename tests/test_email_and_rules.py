@@ -1,4 +1,4 @@
-"""Tests for dynamic GenericRuleExtractor, MIME/IMAP EmailIngestor, and ShiftImporter DB protection."""
+"""Tests for dynamic GenericRuleExtractor, MIME/IMAP EmailIngestor, and ShiftImporter DB protection. test"""
 
 from datetime import date
 from email.message import EmailMessage
