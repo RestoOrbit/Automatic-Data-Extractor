@@ -134,7 +134,14 @@ def _extract_metric_lines(
             lines.append(("Labor Cost", labor_cost))
         if labor_pct is not None:
             lines.append(("Labor Percent", f"{float(labor_pct):.2f}%"))
-        if shift_totals.get("hours_included"):
+        ns_hours = shift_totals.get("net_sales_hours_included")
+        lc_hours = shift_totals.get("labor_cost_hours_included")
+        if ns_hours is not None or lc_hours is not None:
+            ns_label = ", ".join(str(h) for h in (ns_hours or [])) or "None"
+            lc_label = ", ".join(str(h) for h in (lc_hours or [])) or "None"
+            lines.append(("Net Sales Hours", ns_label))
+            lines.append(("Labor Cost Hours", lc_label))
+        elif shift_totals.get("hours_included"):
             hours_str = ", ".join(str(h) for h in shift_totals["hours_included"])
             lines.append(("Hours Included", hours_str))
         if shift_totals.get("guests") is not None:

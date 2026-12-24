@@ -9,7 +9,7 @@ from app.core.config import Settings
 from app.core.logging import get_logger
 from app.db.pool import DatabasePool
 from app.extractors.kitchen_speed_extractor import compute_front_timer_for_window
-from app.extractors.sales_labor_extractor import compute_sales_labor_for_window
+from app.extractors.sales_labor_extractor import compute_sales_labor_for_windows
 from app.models.schemas import ExtractionResult, ShiftImportOutcome
 from app.utils.parsers import (
     extract_shift_type_from_text,
@@ -17,6 +17,7 @@ from app.utils.parsers import (
     get_front_timer_column_for_store,
     infer_shift_from_hourly_rows,
     parse_front_timer_column_map,
+    parse_metric_shift_window,
     parse_shift_window,
 )
 
@@ -98,24 +99,58 @@ def recompute_extraction_for_store_schedule(
     if not isinstance(hourly_rows, list) or not hourly_rows:
         return {}
 
-    start_min, end_min, window_label = parse_shift_window(shift_schedule, target_date, target_shift)
-
     if extraction.report_type == "sales_and_labor_by_hour":
-        shift_totals, matched_rows = compute_sales_labor_for_window(hourly_rows, start_min, end_min)
+        ns_start, ns_end, ns_label, ns_enabled = parse_metric_shift_window(
+            shift_schedule, target_date, target_shift, "netSales"
+        )
+        lc_start, lc_end, lc_label, lc_enabled = parse_metric_shift_window(
+            shift_schedule, target_date, target_shift, "laborCost"
+        )
+        combined_label = f"Net Sales: {ns_label} | Labor Cost: {lc_label}"
+
+        shift_totals, ns_rows, lc_rows = compute_sales_labor_for_windows(
+            hourly_rows,
+            (ns_start, ns_end, ns_enabled),
+            (lc_start, lc_end, lc_enabled),
+        )
         extraction.mapped_shift.net_sales = shift_totals["net_sales"]
         extraction.mapped_shift.labor_cost = shift_totals["labor_cost"]
         extraction.mapped_shift.labor_percent = shift_totals["labor_percent"]
-        extraction.extracted_data["applied_shift_window"] = window_label
+        extraction.extracted_data["applied_shift_window"] = combined_label
+        extraction.extracted_data["applied_net_sales_window"] = ns_label
+        extraction.extracted_data["applied_labor_cost_window"] = lc_label
         extraction.extracted_data["applied_shift_type"] = target_shift
         extraction.extracted_data["applied_shift_totals"] = shift_totals
-        if not matched_rows:
+
+        day_label = target_date.strftime("%A")
+        if not ns_enabled:
             extraction.warnings.append(
-                f"No hourly rows matched {target_shift} window ({window_label})"
+                f"Net Sales is closed/disabled for {target_shift} on {day_label} ({ns_label})"
             )
+        elif not ns_rows:
+            extraction.warnings.append(
+                f"No hourly rows matched Net Sales {target_shift} window ({ns_label})"
+            )
+
+        if not lc_enabled:
+            extraction.warnings.append(
+                f"Labor Cost is closed/disabled for {target_shift} on {day_label} ({lc_label})"
+            )
+        elif not lc_rows:
+            extraction.warnings.append(
+                f"No hourly rows matched Labor Cost {target_shift} window ({lc_label})"
+            )
+
         return {
-            "shift_window": window_label,
-            "rows_matched": len(matched_rows),
+            "shift_window": combined_label,
+            "net_sales_window": ns_label,
+            "labor_cost_window": lc_label,
+            "net_sales_rows_matched": len(ns_rows),
+            "labor_cost_rows_matched": len(lc_rows),
+            "rows_matched": len(shift_totals["hours_included"]),
         }
+
+    start_min, end_min, window_label = parse_shift_window(shift_schedule, target_date, target_shift)
 
     if extraction.report_type == "kitchen_speed_of_service_by_hour":
         target_col = get_front_timer_column_for_store(store_code, custom_map=front_timer_col_map)

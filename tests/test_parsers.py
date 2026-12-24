@@ -13,6 +13,7 @@ from app.utils.parsers import (
     parse_currency,
     parse_duration,
     parse_int,
+    parse_metric_shift_window,
     parse_percent,
     parse_report_date,
     parse_shift_window,
@@ -73,6 +74,68 @@ def test_shift_window_half_open_boundaries():
 
     assert parse_time_to_minutes("16:00") == 960
     assert parse_time_to_minutes("12:00 AM") == 0
+
+
+def test_parse_metric_shift_window_defaults_and_toggles():
+    # Defaults when no store schedule is configured yet
+    assert parse_metric_shift_window(None, date(2026, 12, 22), "Shift 1", "netSales") == (
+        600,
+        960,
+        "10:00 AM – 4:00 PM",
+        True,
+    )
+    assert parse_metric_shift_window(None, date(2026, 12, 22), "Shift 2", "netSales") == (
+        960,
+        1260,
+        "4:00 PM – 9:00 PM",
+        True,
+    )
+    assert parse_metric_shift_window(None, date(2026, 12, 22), "Shift 1", "laborCost") == (
+        540,
+        960,
+        "9:00 AM – 4:00 PM",
+        True,
+    )
+    assert parse_metric_shift_window(None, date(2026, 12, 22), "Shift 2", "laborCost") == (
+        960,
+        1380,
+        "4:00 PM – 11:00 PM",
+        True,
+    )
+
+    schedule = {
+        "sunday": {
+            "isOpen": False,
+            "netSales": {
+                "shift1": {"enabled": True, "from": "10:00 AM", "to": "4:00 PM"},
+                "shift2": {"enabled": True, "from": "4:00 PM", "to": "9:00 PM"},
+            },
+            "laborCost": {
+                "shift1": {"enabled": True, "from": "9:00 AM", "to": "4:00 PM"},
+                "shift2": {"enabled": True, "from": "4:00 PM", "to": "11:00 PM"},
+            },
+        },
+        "tuesday": {
+            "isOpen": True,
+            "netSales": {
+                "shift1": {"enabled": True, "from": "10:00 AM", "to": "4:00 PM"},
+                "shift2": {"enabled": False, "from": "5:00 PM", "to": "9:00 PM"},
+            },
+            "laborCost": {
+                "shift1": {"enabled": True, "from": "9:00 AM", "to": "4:00 PM"},
+                "shift2": {"enabled": True, "from": "4:00 PM", "to": "12:00 AM"},
+            },
+        },
+    }
+    # Closed day disables both metrics
+    assert parse_metric_shift_window(schedule, date(2026, 12, 20), "Shift 1", "netSales")[3] is False
+    assert parse_metric_shift_window(schedule, date(2026, 12, 20), "Shift 2", "laborCost")[3] is False
+
+    # Independent Shift 2 toggle on Tuesday
+    ns_s2 = parse_metric_shift_window(schedule, date(2026, 12, 22), "Shift 2", "netSales")
+    lc_s2 = parse_metric_shift_window(schedule, date(2026, 12, 22), "Shift 2", "laborCost")
+    assert ns_s2 == (1020, 1260, "5:00 PM – 9:00 PM (Disabled)", False)
+    assert lc_s2 == (960, 1440, "4:00 PM – 12:00 AM", True)
 
 
 def test_store_column_mapping_and_aliases():

@@ -240,6 +240,26 @@ def parse_time_to_minutes(raw: str | None) -> int | None:
     return hour * 60 + minute
 
 
+# Default metric-specific extraction windows when not yet saved in stores.shift_schedule
+DEFAULT_METRIC_SHIFT_WINDOWS: dict[str, dict[str, tuple[str, str]]] = {
+    "netSales": {
+        "Shift 1": ("10:00 AM", "4:00 PM"),
+        "Shift 2": ("4:00 PM", "9:00 PM"),
+    },
+    "laborCost": {
+        "Shift 1": ("9:00 AM", "4:00 PM"),
+        "Shift 2": ("4:00 PM", "11:00 PM"),
+    },
+}
+
+_METRIC_KEY_ALIASES: dict[str, tuple[str, str]] = {
+    "netSales": ("netSales", "net_sales"),
+    "net_sales": ("netSales", "net_sales"),
+    "laborCost": ("laborCost", "labor_cost"),
+    "labor_cost": ("laborCost", "labor_cost"),
+}
+
+
 def parse_shift_window(
     shift_schedule: dict[str, Any] | None,
     shift_date: date,
@@ -276,6 +296,72 @@ def parse_shift_window(
         end_min += 1440
 
     return start_min, end_min, f"{raw_from} – {raw_to}"
+
+
+def parse_metric_shift_window(
+    shift_schedule: dict[str, Any] | None,
+    shift_date: date,
+    shift_type: str,
+    metric_key: str,
+) -> tuple[int, int, str, bool]:
+    """Return (start_min, end_min_exclusive, display_label, is_enabled) for Net Sales or Labor Cost.
+
+    Defaults when unconfigured:
+    - netSales:  Shift 1 = 10:00 AM - 4:00 PM, Shift 2 = 4:00 PM - 9:00 PM
+    - laborCost: Shift 1 = 9:00 AM - 4:00 PM,  Shift 2 = 4:00 PM - 11:00 PM
+    Respects the shared day Open/Closed flag (isOpen) and the metric's own shift2.enabled flag.
+    """
+    canonical_key = "netSales" if metric_key in ("netSales", "net_sales") else "laborCost"
+    aliases = _METRIC_KEY_ALIASES.get(metric_key, (canonical_key,))
+    is_shift_1 = shift_type == "Shift 1"
+    shift_field = "shift1" if is_shift_1 else "shift2"
+    default_from, default_to = DEFAULT_METRIC_SHIFT_WINDOWS[canonical_key][
+        "Shift 1" if is_shift_1 else "Shift 2"
+    ]
+
+    raw_from, raw_to = default_from, default_to
+    is_enabled = True
+    disabled_reason: str | None = None
+
+    if shift_schedule and isinstance(shift_schedule, dict):
+        day_key = shift_date.strftime("%A").lower()
+        day_cfg = shift_schedule.get(day_key)
+        if isinstance(day_cfg, dict):
+            if day_cfg.get("isOpen") is False:
+                is_enabled = False
+                disabled_reason = "Closed"
+
+            metric_cfg = None
+            for alias in aliases:
+                candidate = day_cfg.get(alias)
+                if isinstance(candidate, dict):
+                    metric_cfg = candidate
+                    break
+
+            if isinstance(metric_cfg, dict):
+                shift_cfg = metric_cfg.get(shift_field)
+                if isinstance(shift_cfg, dict):
+                    if shift_cfg.get("from") and shift_cfg.get("to"):
+                        raw_from = str(shift_cfg["from"]).strip()
+                        raw_to = str(shift_cfg["to"]).strip()
+                    if is_enabled and not is_shift_1 and shift_cfg.get("enabled") is False:
+                        is_enabled = False
+                        disabled_reason = "Disabled"
+
+    start_min = parse_time_to_minutes(raw_from)
+    end_min = parse_time_to_minutes(raw_to)
+    if start_min is None or end_min is None:
+        start_min = parse_time_to_minutes(default_from) or (600 if is_shift_1 else 960)
+        end_min = parse_time_to_minutes(default_to) or (960 if is_shift_1 else 1260)
+        raw_from, raw_to = default_from, default_to
+
+    if end_min <= start_min:
+        end_min += 1440
+
+    label = f"{raw_from} – {raw_to}"
+    if not is_enabled and disabled_reason:
+        label = f"{label} ({disabled_reason})"
+    return start_min, end_min, label, is_enabled
 
 
 def is_hour_in_shift_window(hour_label: str, start_min: int, end_min: int) -> bool:

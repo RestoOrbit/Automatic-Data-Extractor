@@ -14,9 +14,9 @@ from app.utils.parsers import (
     parse_currency,
     parse_float,
     parse_int,
+    parse_metric_shift_window,
     parse_percent,
     parse_report_date,
-    parse_shift_window,
 )
 
 # Matches rows like:
@@ -79,6 +79,54 @@ def compute_sales_labor_for_window(
         "hours_included": [r.get("hour") for r in matched_rows],
     }
     return shift_totals, matched_rows
+
+
+def compute_sales_labor_for_windows(
+    hourly_rows: list[dict[str, Any]],
+    net_sales_window: tuple[int, int, bool] | tuple[int, int],
+    labor_cost_window: tuple[int, int, bool] | tuple[int, int],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compute Net Sales (plus Guests/Orders) and Labor Cost (plus Labor Hours) using separate [start, end) windows.
+
+    Labor Percent is always derived as (labor_cost / net_sales) * 100 when net_sales > 0, else 0.0.
+    """
+    ns_start, ns_end = net_sales_window[0], net_sales_window[1]
+    ns_enabled = bool(net_sales_window[2]) if len(net_sales_window) > 2 else True
+    lc_start, lc_end = labor_cost_window[0], labor_cost_window[1]
+    lc_enabled = bool(labor_cost_window[2]) if len(labor_cost_window) > 2 else True
+
+    ns_rows = filter_rows_by_shift_window(hourly_rows, ns_start, ns_end) if ns_enabled else []
+    lc_rows = filter_rows_by_shift_window(hourly_rows, lc_start, lc_end) if lc_enabled else []
+
+    net_sales = round(sum(float(r.get("net_sales") or 0.0) for r in ns_rows), 2)
+    guests = sum(int(r.get("guests") or 0) for r in ns_rows)
+    orders = sum(int(r.get("orders") or 0) for r in ns_rows)
+
+    labor_cost = round(sum(float(r.get("labor_cost") or 0.0) for r in lc_rows), 2)
+    labor_hours = round(sum(float(r.get("labor_hours") or 0.0) for r in lc_rows), 2)
+    labor_percent = round((labor_cost / net_sales) * 100, 2) if net_sales > 0 else 0.0
+
+    ns_hours = [r.get("hour") for r in ns_rows]
+    lc_hours = [r.get("hour") for r in lc_rows]
+    combined_hours: list[Any] = []
+    for hour_label in ns_hours + lc_hours:
+        if hour_label not in combined_hours:
+            combined_hours.append(hour_label)
+
+    shift_totals = {
+        "net_sales": net_sales,
+        "labor_cost": labor_cost,
+        "labor_hours": labor_hours,
+        "labor_percent": labor_percent,
+        "guests": guests,
+        "orders": orders,
+        "hours_included": combined_hours,
+        "net_sales_hours_included": ns_hours,
+        "labor_cost_hours_included": lc_hours,
+        "net_sales_enabled": ns_enabled,
+        "labor_cost_enabled": lc_enabled,
+    }
+    return shift_totals, ns_rows, lc_rows
 
 
 class SalesAndLaborExtractor(BaseReportExtractor):
@@ -235,14 +283,25 @@ class SalesAndLaborExtractor(BaseReportExtractor):
         hourly_rows = line_hourly or table_hourly
         warnings: list[str] = []
 
-        # Compute shift-window preview totals (ShiftImporter recomputes strictly using DB shift_schedule)
+        # Compute shift-window preview totals using default Net Sales & Labor Cost windows
+        # (ShiftImporter recomputes strictly using the store's PostgreSQL shift_schedule.)
         inferred_shift = infer_shift_from_hourly_rows(hourly_rows)
         effective_shift = default_shift_type or inferred_shift or "Shift 2"
         preview_date = report_date or date.today()
-        start_min, end_min, window_label = parse_shift_window(None, preview_date, effective_shift)
+        ns_start, ns_end, ns_label, ns_enabled = parse_metric_shift_window(
+            None, preview_date, effective_shift, "netSales"
+        )
+        lc_start, lc_end, lc_label, lc_enabled = parse_metric_shift_window(
+            None, preview_date, effective_shift, "laborCost"
+        )
+        window_label = f"Net Sales: {ns_label} | Labor Cost: {lc_label}"
 
         if hourly_rows:
-            shift_totals, _ = compute_sales_labor_for_window(hourly_rows, start_min, end_min)
+            shift_totals, _, _ = compute_sales_labor_for_windows(
+                hourly_rows,
+                (ns_start, ns_end, ns_enabled),
+                (lc_start, lc_end, lc_enabled),
+            )
             net_sales = shift_totals["net_sales"]
             labor_cost = shift_totals["labor_cost"]
             labor_percent = shift_totals["labor_percent"]
@@ -279,6 +338,8 @@ class SalesAndLaborExtractor(BaseReportExtractor):
                 "totals": totals,
                 "shift_totals_preview": shift_totals,
                 "shift_window_preview": window_label,
+                "net_sales_window_preview": ns_label,
+                "labor_cost_window_preview": lc_label,
                 "hourly_rows": hourly_rows,
             },
             mapped_shift=MappedShiftFields(

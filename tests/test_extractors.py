@@ -5,8 +5,11 @@ from datetime import date
 from app.extractors import build_default_registry
 from app.extractors.kitchen_speed_extractor import compute_front_timer_for_window
 from app.extractors.pdf_reader import read_pdf_document
-from app.extractors.sales_labor_extractor import compute_sales_labor_for_window
-from app.utils.parsers import parse_shift_window
+from app.extractors.sales_labor_extractor import (
+    compute_sales_labor_for_window,
+    compute_sales_labor_for_windows,
+)
+from app.utils.parsers import parse_metric_shift_window, parse_shift_window
 from tests.fixtures.pdf_factory import (
     build_ellijay_sales_labor_full_day_pdf,
     build_hme_zoom_day_report_pdf,
@@ -81,6 +84,41 @@ def test_sales_and_labor_ellijay_full_day_strict_shift_windows():
     assert len(s1_rows) == 6
     assert s1_totals["net_sales"] == 2137.93
     assert s1_totals["labor_cost"] == 362.47
+
+    # Exact shift-wise example: 5:00 PM - 9:00 PM sums 5 PM, 6 PM, 7 PM, 8 PM and excludes 9 PM ($99.38)
+    example_schedule = {
+        "tuesday": {
+            "isOpen": True,
+            "netSales": {
+                "shift1": {"enabled": True, "from": "10:00 AM", "to": "4:00 PM"},
+                "shift2": {"enabled": True, "from": "5:00 PM", "to": "9:00 PM"},
+            },
+            "laborCost": {
+                "shift1": {"enabled": True, "from": "9:00 AM", "to": "4:00 PM"},
+                "shift2": {"enabled": True, "from": "4:00 PM", "to": "11:00 PM"},
+            },
+        }
+    }
+    ns_win = parse_metric_shift_window(example_schedule, date(2026, 12, 22), "Shift 2", "netSales")
+    lc_win = parse_metric_shift_window(example_schedule, date(2026, 12, 22), "Shift 2", "laborCost")
+    split_totals, ns_rows, lc_rows = compute_sales_labor_for_windows(
+        rows,
+        (ns_win[0], ns_win[1], ns_win[3]),
+        (lc_win[0], lc_win[1], lc_win[3]),
+    )
+    assert [r["hour"] for r in ns_rows] == ["5:00 PM", "6:00 PM", "7:00 PM", "8:00 PM"]
+    assert split_totals["net_sales"] == 1656.32
+    assert [r["hour"] for r in lc_rows] == [
+        "4:00 PM",
+        "5:00 PM",
+        "6:00 PM",
+        "7:00 PM",
+        "8:00 PM",
+        "9:00 PM",
+        "10:00 PM",
+    ]
+    assert split_totals["labor_cost"] == 428.78
+    assert split_totals["labor_percent"] == round((428.78 / 1656.32) * 100, 2)
 
 
 def test_kitchen_speed_ellijay_uses_fc_expo_for_front_timer():
