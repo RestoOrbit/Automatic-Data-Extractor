@@ -25,9 +25,9 @@ logger = get_logger(__name__)
 _DEFAULT_SERVICE_METRICS = {
     "carsOver430": 0,
     "carsOver430Total": 0,
-    "frontTimerMinutes": 15,
+    "frontTimerMinutes": 0,
     "frontTimerSeconds": 0,
-    "shiftMinutes": 15,
+    "shiftMinutes": 0,
     "shiftSeconds": 0,
 }
 
