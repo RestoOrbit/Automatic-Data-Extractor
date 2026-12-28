@@ -13,6 +13,7 @@ from app.utils.parsers import parse_metric_shift_window, parse_shift_window
 from tests.fixtures.pdf_factory import (
     build_ellijay_sales_labor_full_day_pdf,
     build_hme_zoom_day_report_pdf,
+    build_hme_zoom_metter_daypart_pdf,
     build_jasper_kitchen_speed_pdf,
     build_kitchen_speed_pdf,
     build_sales_and_labor_pdf,
@@ -201,5 +202,31 @@ def test_hme_zoom_nitro_day_report_extraction():
     assert result.mapped_shift.shift_seconds == 15
     assert result.mapped_shift.cars_over_430 == 8
     assert result.mapped_shift.cars_over_430_total == 220
+    assert result.mapped_shift.cars_over_430_percent == 3.0
     assert result.mapped_shift.front_timer_minutes is None
     assert result.extracted_data["goal_d_threshold"] == "04:30"
+    assert result.extracted_data["cars_over_goal_percent"] == 3.0
+    assert result.extracted_data["goal_430_source_group"] == "Cars >= Goal D"
+
+
+def test_hme_zoom_nitro_extracts_0430_from_any_goal_column_and_percent():
+    pdf_bytes = build_hme_zoom_metter_daypart_pdf(store_code="43246")
+    doc = read_pdf_document(pdf_bytes, filename="122326_43246_Summary_DP_Evening Shift.pdf")
+    registry = build_default_registry()
+
+    extractor, score = registry.resolve(doc, "122326_43246_Summary_DP_Evening Shift.pdf")
+    assert extractor is not None
+    assert extractor.report_type == "hme_zoom_nitro_day_report"
+    assert score >= 0.85
+
+    result = extractor.extract(doc, filename="122326_43246_Summary_DP_Evening Shift.pdf")
+    assert result.store_code == "43246"
+    assert result.report_date == date(2026, 12, 23)
+    assert result.mapped_shift.shift_minutes == 2
+    assert result.mapped_shift.shift_seconds == 40
+    assert result.mapped_shift.cars_over_430 == 6
+    assert result.mapped_shift.cars_over_430_total == 54
+    assert result.mapped_shift.cars_over_430_percent == 11.0
+    assert result.extracted_data["goal_d_threshold"] == "04:30"
+    assert result.extracted_data["cars_over_goal_percent"] == 11.0
+    assert result.extracted_data["goal_430_source_group"] == "Cars < Goal B"

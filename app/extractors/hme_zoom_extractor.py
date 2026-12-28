@@ -1,7 +1,6 @@
 """Extractor for HME ZOOM Nitro 'Summary Daypart Report' (Day Report) PDFs from zoom@hmeqsr.com."""
 
 import re
-from typing import Any
 
 from app.extractors.base import BaseReportExtractor
 from app.extractors.pdf_reader import ParsedPdfDocument
@@ -11,6 +10,7 @@ from app.utils.parsers import (
     extract_store_code_from_text,
     parse_duration,
     parse_int,
+    parse_percent,
     parse_report_date,
 )
 
@@ -21,21 +21,16 @@ _LANE_TOTAL_SUMMARY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Row in Goal Statistics table:
-# Lane Total   A 54 25%   B 51 23%   C 33 15%   04:30 74 34%   04:30 8 3%
-_LANE_TOTAL_GOAL_RE = re.compile(
-    r"^Lane\s+Total\s+(?!2\b).*?"
-    r"(?:0?4:30|\d{1,2}:\d{2})\s+(\d[\d,]*)\s+\d+%\s+"
-    r"(0?4:30|\d{1,2}:\d{2})\s+(\d[\d,]*)\s+(\d+%)",
+# Matches explicit "04:30 <cars> <pct>%" triples anywhere in a Goal Statistics Lane Total row
+_GOAL_430_TRIPLE_RE = re.compile(
+    r"\b(0?4:30)\s+(\d[\d,]*)\s+(\d+(?:\.\d+)?)%",
     re.IGNORECASE,
 )
 
-# Matches explicit "04:30 <cars> <pct>" pairs (used as fallback when line wraps differently)
-_GOAL_430_PAIR_RE = re.compile(r"\b0?4:30\s+(\d[\d,]*)\s+\d+%", re.IGNORECASE)
-
+_GOAL_430_TOKEN_RE = re.compile(r"^0?4:30$")
 _STORE_HEADER_RE = re.compile(r"\bStore\s*:\s*#?\s*(\d{4,6})\b", re.IGNORECASE)
 _DATE_RANGE_RE = re.compile(
-    r"Date\s+Range\s*:\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))"
+    r"Date(?:\s+Range)?\s*:?\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))"
     r"\s+to\s+"
     r"(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))",
     re.IGNORECASE,
@@ -52,8 +47,15 @@ def _is_lane_total_label(label: str) -> bool:
     return normalized == "lane total"
 
 
+def _is_goal_430(value: str | None) -> bool:
+    """Return True if value represents the 04:30 / 4:30 goal threshold."""
+    if not value:
+        return False
+    return bool(_GOAL_430_TOKEN_RE.match(value.strip()))
+
+
 class HmeZoomNitroExtractor(BaseReportExtractor):
-    """Extracts Shift Service Time (Avg Time) and Cars Over 4:30 from HME ZOOM Nitro PDFs."""
+    """Extracts Shift Service Time (Avg Time) and 04:30 Goal stats from HME ZOOM Nitro PDFs."""
 
     report_type = "hme_zoom_nitro_day_report"
     report_title = "HME ZOOM Nitro Summary Daypart Report"
@@ -71,7 +73,9 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
             score += 0.2
         if "cars >= goal d" in text_lower or "cars >=goal d" in text_lower:
             score += 0.1
-        if "day report" in text_lower and ("menu board" in text_lower or "lane statistics" in text_lower):
+        if ("day report" in text_lower or "daypart summary report" in text_lower) and (
+            "menu board" in text_lower or "menu" in text_lower or "lane statistics" in text_lower
+        ):
             score += 0.15
         if "summary_dp" in name_lower or "zoom" in name_lower:
             score += 0.1
@@ -118,77 +122,107 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
 
         return None, None
 
-    def _extract_goal_d_from_tables(
+    def _extract_goal_430_from_tables(
         self, doc: ParsedPdfDocument
-    ) -> tuple[int | None, str | None]:
-        """Extract (cars_over_goal, goal_time_raw) from 'Goal Statistics', row 'Lane Total', 'Cars >= Goal D'."""
+    ) -> tuple[int | None, float | None, str | None, str | None]:
+        """Find (cars, percent, goal_time_raw, group_label) for whichever Goal column has 04:30 on 'Lane Total'.
+
+        Searches across all Goal Statistics columns (Goal A, B, C, D, >= Goal D). If 04:30 appears in
+        multiple columns (e.g. both '< Goal D' and '>= Goal D'), the last match (>= Goal D) is selected.
+        """
         for table in doc.tables:
             if not table:
                 continue
-            joined_all = " ".join(" ".join(r).lower() for r in table[:4])
-            if "goal" not in joined_all or ("cars >= goal d" not in joined_all and "goal d" not in joined_all):
+            joined_all = " ".join(" ".join(r).lower() for r in table[:5])
+            if "goal" not in joined_all:
                 continue
 
-            # Determine column index of 'Cars >= Goal D' -> 'Cars' subcolumn
-            target_goal_col: int | None = None
-            target_cars_col: int | None = None
             event_col = 0
-
-            # Scan header rows to find 'Cars >= Goal D' group start column
-            group_start: int | None = None
-            for row in table[:4]:
-                for c_i, cell in enumerate(row):
-                    cl = " ".join(cell.lower().split())
-                    if "cars >= goal d" in cl or "cars >=goal d" in cl:
-                        group_start = c_i
-                        break
-                if group_start is not None:
-                    break
-
-            # Find data start row (first row after 'event' header)
             data_start_idx = 0
+            sub_header_idx: int | None = None
+            group_header_idx: int | None = None
+
             for r_i, row in enumerate(table[:6]):
+                row_lower = " ".join(c.lower() for c in row)
+                if "cars < goal" in row_lower or "cars >= goal" in row_lower or "cars >=goal" in row_lower:
+                    group_header_idx = r_i
                 for c_i, cell in enumerate(row):
                     if cell.strip().lower() == "event":
                         event_col = c_i
+                        sub_header_idx = r_i
                         data_start_idx = r_i + 1
                         break
+                if sub_header_idx is not None:
+                    break
 
-            # If group_start was located, look for the 'Goal' and 'Cars' subcolumns from there onward
-            if group_start is not None and data_start_idx > 0:
-                sub_header = table[data_start_idx - 1]
-                for c_i in range(group_start, min(group_start + 3, len(sub_header))):
+            # Build (goal_col, cars_col, pct_col, group_label) triples from sub-header row
+            triples: list[tuple[int, int, int, str | None]] = []
+            if sub_header_idx is not None:
+                sub_header = table[sub_header_idx]
+                group_row = table[group_header_idx] if group_header_idx is not None else []
+                c_i = 0
+                while c_i < len(sub_header):
                     sh = sub_header[c_i].strip().lower()
-                    if sh.startswith("goal") and target_goal_col is None:
-                        target_goal_col = c_i
-                    elif sh == "cars" and target_cars_col is None:
-                        target_cars_col = c_i
+                    if sh.startswith("goal"):
+                        cars_col: int | None = None
+                        pct_col: int | None = None
+                        for look in range(c_i + 1, min(c_i + 5, len(sub_header))):
+                            lsh = sub_header[look].strip().lower()
+                            lsh_alpha = re.sub(r"[^a-z]", "", lsh)
+                            if "%" in lsh and pct_col is None:
+                                pct_col = look
+                            elif ("cars" in lsh_alpha or look == c_i + 1) and cars_col is None:
+                                cars_col = look
+                            elif lsh.startswith("goal"):
+                                break
+
+                        group_label: str | None = None
+                        for g_idx in range(c_i, -1, -1):
+                            if g_idx < len(group_row) and group_row[g_idx].strip():
+                                group_label = " ".join(group_row[g_idx].split())
+                                break
+
+                        if cars_col is not None and pct_col is not None:
+                            triples.append((c_i, cars_col, pct_col, group_label))
+                            c_i = pct_col + 1
+                            continue
+                    c_i += 1
 
             for row in table[data_start_idx:]:
-                if event_col >= len(row):
-                    continue
-                if not _is_lane_total_label(row[event_col]):
+                if event_col >= len(row) or not _is_lane_total_label(row[event_col]):
                     continue
 
-                if target_cars_col is not None and target_cars_col < len(row):
-                    cars_val = parse_int(row[target_cars_col])
-                    goal_val = (
-                        row[target_goal_col].strip()
-                        if target_goal_col is not None and target_goal_col < len(row)
-                        else None
-                    )
-                    if cars_val is not None:
-                        return cars_val, goal_val
+                matches: list[tuple[int, float | None, str, str | None]] = []
+                for g_col, c_col, p_col, g_label in triples:
+                    if g_col >= len(row) or c_col >= len(row):
+                        continue
+                    goal_val = row[g_col].strip()
+                    if _is_goal_430(goal_val):
+                        cars_val = parse_int(row[c_col])
+                        pct_val = parse_percent(row[p_col]) if p_col < len(row) else None
+                        if cars_val is not None:
+                            matches.append((cars_val, pct_val, goal_val, g_label))
 
-                # Structural fallback: standard Goal Statistics table has 16 columns;
-                # last triple is (Goal >= D, Cars >= D, % >= D).
-                if len(row) >= 15:
-                    goal_val = row[-3].strip()
-                    cars_val = parse_int(row[-2])
-                    if cars_val is not None and parse_duration(goal_val) is not None:
-                        return cars_val, goal_val
+                if matches:
+                    return matches[-1]
 
-        return None, None
+                # Fallback: scan non-empty cells sequentially for <04:30, cars, pct%>
+                non_empty = [c.strip() for c in row[event_col + 1 :] if c.strip()]
+                for idx in range(len(non_empty) - 1):
+                    if _is_goal_430(non_empty[idx]):
+                        cars_val = parse_int(non_empty[idx + 1])
+                        pct_val = (
+                            parse_percent(non_empty[idx + 2])
+                            if idx + 2 < len(non_empty) and "%" in non_empty[idx + 2]
+                            else None
+                        )
+                        if cars_val is not None:
+                            matches.append((cars_val, pct_val, non_empty[idx], None))
+
+                if matches:
+                    return matches[-1]
+
+        return None, None, None, None
 
     def _extract_summary_from_lines(
         self, doc: ParsedPdfDocument
@@ -200,9 +234,9 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
                 return parse_int(match.group(1)), match.group(2).strip()
         return None, None
 
-    def _extract_goal_d_from_lines(
+    def _extract_goal_430_from_lines(
         self, doc: ParsedPdfDocument
-    ) -> tuple[int | None, str | None]:
+    ) -> tuple[int | None, float | None, str | None]:
         for line in doc.lines:
             normalized = " ".join(line.split())
             if not normalized.lower().startswith("lane total"):
@@ -210,16 +244,12 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
             if re.match(r"^lane\s+total\s+2\b", normalized, re.IGNORECASE):
                 continue
 
-            match = _LANE_TOTAL_GOAL_RE.match(normalized)
-            if match:
-                return parse_int(match.group(3)), match.group(2).strip()
+            matches = _GOAL_430_TRIPLE_RE.findall(normalized)
+            if matches:
+                goal_raw, cars_raw, pct_raw = matches[-1]
+                return parse_int(cars_raw), parse_percent(pct_raw), goal_raw.strip()
 
-            # Check if line has at least two "04:30 <cars> <pct>" segments (< Goal D and >= Goal D)
-            pairs = _GOAL_430_PAIR_RE.findall(normalized)
-            if len(pairs) >= 2:
-                return parse_int(pairs[-1]), "04:30"
-
-        return None, None
+        return None, None, None
 
     def extract(
         self,
@@ -252,10 +282,11 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
             total_cars = total_cars if total_cars is not None else line_cars
             avg_time_raw = avg_time_raw or line_avg
 
-        cars_over_430, goal_threshold = self._extract_goal_d_from_tables(doc)
+        cars_over_430, cars_over_430_pct, goal_threshold, goal_group = self._extract_goal_430_from_tables(doc)
         if cars_over_430 is None:
-            line_over, line_goal = self._extract_goal_d_from_lines(doc)
+            line_over, line_pct, line_goal = self._extract_goal_430_from_lines(doc)
             cars_over_430 = line_over
+            cars_over_430_pct = cars_over_430_pct if cars_over_430_pct is not None else line_pct
             goal_threshold = goal_threshold or line_goal
 
         avg_parts = parse_duration(avg_time_raw)
@@ -269,11 +300,7 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
         if total_cars is None:
             warnings.append("Could not extract 'Total Cars' from Lane Total row")
         if cars_over_430 is None:
-            warnings.append("Could not extract 'Cars >= Goal D' from Goal Statistics Lane Total row")
-        if goal_threshold and goal_threshold not in ("04:30", "4:30"):
-            warnings.append(
-                f"Expected Goal D threshold 04:30 but found '{goal_threshold}' in Goal Statistics table"
-            )
+            warnings.append("Could not locate 04:30 goal column on Lane Total row in Goal Statistics table")
 
         matched_count = sum(x is not None for x in (avg_parts, total_cars, cars_over_430))
         confidence = 0.99 if matched_count == 3 else (0.75 if matched_count >= 2 else 0.45)
@@ -292,7 +319,9 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
                 "lane_total_cars": total_cars,
                 "lane_total_avg_time": avg_parts.model_dump() if avg_parts else None,
                 "cars_over_goal_d": cars_over_430,
+                "cars_over_goal_percent": cars_over_430_pct,
                 "goal_d_threshold": goal_threshold,
+                "goal_430_source_group": goal_group,
             },
             mapped_shift=MappedShiftFields(
                 store_code=store_code,
@@ -303,6 +332,7 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
                 shift_seconds=avg_parts.seconds if avg_parts else None,
                 cars_over_430=cars_over_430,
                 cars_over_430_total=total_cars,
+                cars_over_430_percent=cars_over_430_pct,
             ),
             warnings=warnings,
         )

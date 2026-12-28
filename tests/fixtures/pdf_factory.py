@@ -389,3 +389,79 @@ def build_hme_zoom_day_report_pdf(store_code: str = "10912") -> bytes:
     c.showPage()
     c.save()
     return buf.getvalue()
+
+
+def build_hme_zoom_metter_daypart_pdf(store_code: str = "43246") -> bytes:
+    """Generate HME 'Daypart Summary Report' where 04:30 sits in 'Cars < Goal B' (6 cars, 11%)."""
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    width, height = letter
+
+    c.setFillColor(colors.HexColor("#2c344a"))
+    c.rect(30, height - 105, width - 60, 75, fill=1, stroke=0)
+    c.setFillColor(colors.white)
+    c.setFont("Helvetica-Bold", 11)
+    c.drawCentredString(width / 2, height - 48, "Daypart Summary Report")
+    c.setFont("Helvetica-Bold", 8.5)
+    c.drawString(40, height - 68, f"Restaurant #{store_code} DQ Metter")
+    c.drawRightString(width - 40, height - 68, "Print Date 12/23/2026 9:35:04 PM")
+    c.drawString(40, height - 88, "Date 12/23/2026 4:01:00 PM to 12/23/2026 9:34:59 PM")
+
+    summary_data = [
+        ["Event", "Total Cars", "Avg Time (mm:ss)", "Top 3 Longest Times", "Duration (mm:ss)"],
+        ["Menu", "52", "00:49", "12/23/2026 6:29:48 PM", "02:25"],
+        ["Greet", "52", "00:05", "12/23/2026 4:47:03 PM", "00:29"],
+        ["Service", "54", "01:29", "12/23/2026 6:52:58 PM", "03:16"],
+        ["Lane Total", "54", "02:40", "12/23/2026 6:52:58 PM", "05:34"],
+        ["Lane Total 2", "54", "02:40", "12/23/2026 6:52:58 PM", "05:34"],
+        ["Avg Queue Time", "52", "00:24", "12/23/2026 7:25:54 PM", "03:36"],
+    ]
+    t1 = Table(summary_data, colWidths=[105, 65, 85, 160, 95])
+    t1.setStyle(
+        TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.7, colors.black),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f3d2a2")),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+            ]
+        )
+    )
+    t1.wrapOn(c, width, height)
+    t1.drawOn(c, 30, height - 270)
+
+    goal_data = [
+        ["Goal Statistics", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""],
+        ["", "Cars < Goal A", "", "", "Cars < Goal B", "", "", "Cars < Goal C", "", "", "Cars < Goal D", "", "", "Cars >= Goal D", "", ""],
+        ["Event", "Goal (mm:ss)", "Cars", "%", "Goal (mm:ss)", "Cars", "%", "Goal (mm:ss)", "Cars", "%", "Goal (mm:ss)", "Cars", "%", "Goal (mm:ss)", "Cars", "%"],
+        ["Menu", "00:30", "17", "33%", "00:40", "8", "15%", "00:50", "7", "13%", "01:00", "4", "8%", "01:00", "16", "31%"],
+        ["Greet", "00:05", "28", "54%", "00:10", "17", "33%", "00:15", "4", "8%", "00:20", "1", "2%", "00:20", "2", "4%"],
+        ["Service", "02:25", "48", "89%", "03:40", "6", "11%", "05:05", "0", "0%", "06:40", "0", "0%", "06:40", "0", "0%"],
+        ["Lane Total", "03:30", "45", "83%", "04:30", "6", "11%", "06:00", "3", "6%", "08:00", "0", "0%", "08:00", "0", "0%"],
+        ["Lane Total 2", "03:30", "45", "83%", "04:30", "6", "11%", "06:00", "3", "6%", "08:00", "0", "0%", "08:00", "0", "0%"],
+    ]
+    col_w = [66] + [35, 28, 26] * 5
+    t2 = Table(goal_data, colWidths=col_w)
+    t2.setStyle(
+        TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.7, colors.black),
+                ("SPAN", (0, 0), (15, 0)),
+                ("SPAN", (1, 1), (3, 1)),
+                ("SPAN", (4, 1), (6, 1)),
+                ("SPAN", (7, 1), (9, 1)),
+                ("SPAN", (10, 1), (12, 1)),
+                ("SPAN", (13, 1), (15, 1)),
+                ("BACKGROUND", (0, 0), (-1, 2), colors.HexColor("#f3d2a2")),
+                ("FONTNAME", (0, 0), (-1, 2), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 6.2),
+                ("ALIGN", (0, 0), (-1, 1), "CENTER"),
+            ]
+        )
+    )
+    t2.wrapOn(c, width, height)
+    t2.drawOn(c, 30, height - 430)
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()

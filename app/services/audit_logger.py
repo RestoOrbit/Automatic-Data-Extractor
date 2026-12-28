@@ -180,10 +180,21 @@ def _extract_metric_lines(
             lines.append(("Avg Shift Time", f"{shift_str}  [Row: Lane Total, Col: Avg Time]"))
         over_430 = mapped_shift.get("cars_over_430")
         total_cars = mapped_shift.get("cars_over_430_total")
+        over_pct = mapped_shift.get("cars_over_430_percent")
         if over_430 is not None or total_cars is not None:
             goal_label = extracted_data.get("goal_d_threshold") or "04:30"
+            source_group = extracted_data.get("goal_430_source_group")
+            goal_tag = f"{source_group}: {goal_label}" if source_group else f"Goal >= {goal_label}"
+            pct_text = (
+                f" ({int(over_pct) if float(over_pct).is_integer() else float(over_pct)}%)"
+                if over_pct is not None
+                else ""
+            )
             lines.append(
-                ("Cars Over 4:30", f"{over_430 if over_430 is not None else 'N/A'} / {total_cars if total_cars is not None else 'N/A'}  [Goal >= {goal_label}]")
+                (
+                    "Cars Over 4:30",
+                    f"{over_430 if over_430 is not None else 'N/A'} / {total_cars if total_cars is not None else 'N/A'}{pct_text}  [{goal_tag}]",
+                )
             )
         if extracted_data.get("date_range_start") or extracted_data.get("date_range_end"):
             lines.append(

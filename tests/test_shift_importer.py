@@ -94,6 +94,7 @@ def test_build_selective_updates_only_non_null_fields():
             shift_seconds=15,
             cars_over_430=8,
             cars_over_430_total=220,
+            cars_over_430_percent=3.0,
         ),
     )
     assert ShiftImporter.build_selective_updates(hme_extraction) == {
@@ -102,6 +103,7 @@ def test_build_selective_updates_only_non_null_fields():
             "shiftSeconds": 15,
             "carsOver430": 8,
             "carsOver430Total": 220,
+            "carsOver430Percent": 3,
         }
     }
 

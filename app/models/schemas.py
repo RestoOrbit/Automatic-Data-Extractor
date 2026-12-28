@@ -33,6 +33,7 @@ class MappedShiftFields(BaseModel):
     front_timer_seconds: int | None = Field(default=None, ge=0, le=59)
     cars_over_430: int | None = Field(default=None, ge=0)
     cars_over_430_total: int | None = Field(default=None, ge=0)
+    cars_over_430_percent: float | None = Field(default=None, ge=0, le=100)
     peak_minutes: int | None = Field(default=None, ge=0)
     peak_seconds: int | None = Field(default=None, ge=0, le=59)
     perfect_time_seconds: int | None = Field(default=None, ge=0)

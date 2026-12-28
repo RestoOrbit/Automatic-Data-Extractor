@@ -26,6 +26,7 @@ logger = get_logger(__name__)
 _DEFAULT_SERVICE_METRICS = {
     "carsOver430": 0,
     "carsOver430Total": 0,
+    "carsOver430Percent": 0,
     "frontTimerMinutes": 0,
     "frontTimerSeconds": 0,
     "shiftMinutes": 0,
@@ -375,7 +376,7 @@ class ShiftImporter:
         if mapped.pulled_cars is not None:
             updates["pulled_cars"] = int(mapped.pulled_cars)
 
-        service_patch: dict[str, int] = {}
+        service_patch: dict[str, int | float] = {}
         if mapped.front_timer_minutes is not None:
             service_patch["frontTimerMinutes"] = int(mapped.front_timer_minutes)
         if mapped.front_timer_seconds is not None:
@@ -388,6 +389,9 @@ class ShiftImporter:
             service_patch["carsOver430"] = int(mapped.cars_over_430)
         if mapped.cars_over_430_total is not None:
             service_patch["carsOver430Total"] = int(mapped.cars_over_430_total)
+        if mapped.cars_over_430_percent is not None:
+            pct = round(float(mapped.cars_over_430_percent), 2)
+            service_patch["carsOver430Percent"] = int(pct) if pct.is_integer() else pct
         if mapped.peak_minutes is not None:
             service_patch["peakMinutes"] = int(mapped.peak_minutes)
         if mapped.peak_seconds is not None:
