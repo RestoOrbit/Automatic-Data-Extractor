@@ -102,6 +102,7 @@ def test_sales_and_labor_ellijay_full_day_strict_shift_windows():
     }
     ns_win = parse_metric_shift_window(example_schedule, date(2026, 12, 22), "Shift 2", "netSales")
     lc_win = parse_metric_shift_window(example_schedule, date(2026, 12, 22), "Shift 2", "laborCost")
+    assert lc_win[3] is False
     split_totals, ns_rows, lc_rows = compute_sales_labor_for_windows(
         rows,
         (ns_win[0], ns_win[1], ns_win[3]),
@@ -109,17 +110,15 @@ def test_sales_and_labor_ellijay_full_day_strict_shift_windows():
     )
     assert [r["hour"] for r in ns_rows] == ["5:00 PM", "6:00 PM", "7:00 PM", "8:00 PM"]
     assert split_totals["net_sales"] == 1656.32
-    assert [r["hour"] for r in lc_rows] == [
-        "4:00 PM",
-        "5:00 PM",
-        "6:00 PM",
-        "7:00 PM",
-        "8:00 PM",
-        "9:00 PM",
-        "10:00 PM",
-    ]
-    assert split_totals["labor_cost"] == 428.78
-    assert split_totals["labor_percent"] == round((428.78 / 1656.32) * 100, 2)
+    assert lc_rows == []
+    assert split_totals["labor_cost"] is None
+    assert split_totals["labor_percent"] is None
+
+    # Shift 1 Labor Cost continues to extract normally
+    lc_s1_win = parse_metric_shift_window(example_schedule, date(2026, 12, 22), "Shift 1", "laborCost")
+    assert lc_s1_win[3] is True
+    assert lc_s1_win[0] == 9 * 60
+    assert lc_s1_win[1] == 16 * 60
 
 
 def test_kitchen_speed_ellijay_uses_fc_expo_for_front_timer():

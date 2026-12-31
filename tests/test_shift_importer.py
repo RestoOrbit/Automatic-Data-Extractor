@@ -166,26 +166,18 @@ def test_recompute_extraction_for_store_schedule_sales_and_kitchen():
         target_shift="Shift 2",
     )
     assert sales_ext.mapped_shift.net_sales == 1656.32
-    assert sales_ext.mapped_shift.labor_cost == 428.78
-    assert sales_ext.mapped_shift.labor_percent == round((428.78 / 1656.32) * 100, 2)
+    assert sales_ext.mapped_shift.labor_cost is None
+    assert sales_ext.mapped_shift.labor_percent is None
     assert sales_ext.extracted_data["applied_net_sales_window"] == "5:00 PM – 9:00 PM"
-    assert sales_ext.extracted_data["applied_labor_cost_window"] == "4:00 PM – 11:00 PM"
+    assert sales_ext.extracted_data["applied_labor_cost_window"] == "Disabled (Shift 2)"
     assert sales_ext.extracted_data["applied_shift_totals"]["net_sales_hours_included"] == [
         "5:00 PM",
         "6:00 PM",
         "7:00 PM",
         "8:00 PM",
     ]
-    assert sales_ext.extracted_data["applied_shift_totals"]["labor_cost_hours_included"] == [
-        "4:00 PM",
-        "5:00 PM",
-        "6:00 PM",
-        "7:00 PM",
-        "8:00 PM",
-        "9:00 PM",
-        "10:00 PM",
-    ]
-    assert sales_ext.extracted_data["applied_shift_totals"]["labor_hours"] == 32.14
+    assert sales_ext.extracted_data["applied_shift_totals"]["labor_cost_hours_included"] == []
+    assert sales_ext.extracted_data["applied_shift_totals"]["labor_hours"] is None
 
     # Fallback when a store schedule only has standard shift1/shift2 (no netSales/laborCost yet)
     legacy_schedule = {

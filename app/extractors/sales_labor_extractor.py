@@ -102,9 +102,21 @@ def compute_sales_labor_for_windows(
     guests = sum(int(r.get("guests") or 0) for r in ns_rows)
     orders = sum(int(r.get("orders") or 0) for r in ns_rows)
 
-    labor_cost = round(sum(float(r.get("labor_cost") or 0.0) for r in lc_rows), 2)
-    labor_hours = round(sum(float(r.get("labor_hours") or 0.0) for r in lc_rows), 2)
-    labor_percent = round((labor_cost / net_sales) * 100, 2) if net_sales > 0 else 0.0
+    labor_cost = (
+        round(sum(float(r.get("labor_cost") or 0.0) for r in lc_rows), 2)
+        if lc_enabled
+        else None
+    )
+    labor_hours = (
+        round(sum(float(r.get("labor_hours") or 0.0) for r in lc_rows), 2)
+        if lc_enabled
+        else None
+    )
+    labor_percent = (
+        round((labor_cost / net_sales) * 100, 2)
+        if (lc_enabled and labor_cost is not None and net_sales > 0)
+        else (0.0 if lc_enabled else None)
+    )
 
     ns_hours = [r.get("hour") for r in ns_rows]
     lc_hours = [r.get("hour") for r in lc_rows]
@@ -308,15 +320,15 @@ class SalesAndLaborExtractor(BaseReportExtractor):
         else:
             shift_totals = None
             net_sales = totals.get("net_sales")
-            labor_cost = totals.get("labor_cost")
-            labor_percent = totals.get("labor_percent")
+            labor_cost = totals.get("labor_cost") if lc_enabled else None
+            labor_percent = totals.get("labor_percent") if lc_enabled else None
             warnings.append(
                 "Could not extract hourly rows from Sales and Labor report; falling back to report Total"
             )
 
         if net_sales is None:
             warnings.append("Could not locate Net Sales in Sales and Labor report")
-        if labor_cost is None:
+        if lc_enabled and labor_cost is None:
             warnings.append("Could not locate Labor Dollars in Sales and Labor report")
 
         if store_code is None and store_name == "All DQ Locations":

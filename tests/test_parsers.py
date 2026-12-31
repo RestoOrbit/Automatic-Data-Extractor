@@ -97,10 +97,10 @@ def test_parse_metric_shift_window_defaults_and_toggles():
         True,
     )
     assert parse_metric_shift_window(None, date(2026, 12, 22), "Shift 2", "laborCost") == (
-        960,
-        1380,
-        "4:00 PM – 11:00 PM",
-        True,
+        0,
+        0,
+        "Disabled (Shift 2)",
+        False,
     )
 
     schedule = {
@@ -135,7 +135,7 @@ def test_parse_metric_shift_window_defaults_and_toggles():
     ns_s2 = parse_metric_shift_window(schedule, date(2026, 12, 22), "Shift 2", "netSales")
     lc_s2 = parse_metric_shift_window(schedule, date(2026, 12, 22), "Shift 2", "laborCost")
     assert ns_s2 == (1020, 1260, "5:00 PM – 9:00 PM (Disabled)", False)
-    assert lc_s2 == (960, 1440, "4:00 PM – 12:00 AM", True)
+    assert lc_s2 == (0, 0, "Disabled (Shift 2)", False)
 
 
 def test_store_column_mapping_and_aliases():

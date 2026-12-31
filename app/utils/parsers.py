@@ -248,7 +248,8 @@ DEFAULT_METRIC_SHIFT_WINDOWS: dict[str, dict[str, tuple[str, str]]] = {
     },
     "laborCost": {
         "Shift 1": ("9:00 AM", "4:00 PM"),
-        "Shift 2": ("4:00 PM", "11:00 PM"),
+        # Shift 2 Labor Cost timing slot commented out - Shift 2 Labor Cost should not be extracted
+        # "Shift 2": ("4:00 PM", "11:00 PM"),
     },
 }
 
@@ -315,6 +316,11 @@ def parse_metric_shift_window(
     aliases = _METRIC_KEY_ALIASES.get(metric_key, (canonical_key,))
     is_shift_1 = shift_type == "Shift 1"
     shift_field = "shift1" if is_shift_1 else "shift2"
+
+    # Shift 2 Labor Cost extraction is disabled globally
+    if canonical_key == "laborCost" and not is_shift_1:
+        return 0, 0, "Disabled (Shift 2)", False
+
     default_from, default_to = DEFAULT_METRIC_SHIFT_WINDOWS[canonical_key][
         "Shift 1" if is_shift_1 else "Shift 2"
     ]
