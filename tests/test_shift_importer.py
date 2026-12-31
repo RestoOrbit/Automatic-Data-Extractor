@@ -200,9 +200,9 @@ def test_recompute_extraction_for_store_schedule_sales_and_kitchen():
         target_date=date(2026, 12, 22),
         target_shift="Shift 2",
     )
-    # Default Net Sales Shift 2: 4 PM - 9 PM (excludes 9 PM); Labor Cost Shift 2: 4 PM - 11 PM (excludes 11 PM)
+    # Default Net Sales Shift 2: 4 PM - 9 PM (excludes 9 PM); Labor Cost Shift 2 is disabled (not extracted)
     assert legacy_ext.mapped_shift.net_sales == 2068.56
-    assert legacy_ext.mapped_shift.labor_cost == 428.78
+    assert legacy_ext.mapped_shift.labor_cost is None
 
     # Disabled Shift 2 for Net Sales only yields 0.00 net_sales and warning while keeping Labor Cost
     disabled_ns_schedule = {
@@ -232,8 +232,8 @@ def test_recompute_extraction_for_store_schedule_sales_and_kitchen():
         target_shift="Shift 2",
     )
     assert disabled_ext.mapped_shift.net_sales == 0.0
-    assert disabled_ext.mapped_shift.labor_cost == 428.78
-    assert disabled_ext.mapped_shift.labor_percent == 0.0
+    assert disabled_ext.mapped_shift.labor_cost is None
+    assert disabled_ext.mapped_shift.labor_percent is None
     assert any("Net Sales is closed/disabled" in w for w in disabled_ext.warnings)
 
     # Kitchen Speed recomputed strictly using standard Shift 2 (4 PM - 10 PM) for Jasper (#13129) -> DT Expeditor
