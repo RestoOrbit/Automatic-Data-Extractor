@@ -8,6 +8,7 @@ from app.models.schemas import ExtractionResult, MappedShiftFields
 from app.utils.parsers import (
     extract_shift_type_from_text,
     extract_store_code_from_text,
+    infer_shift_from_time_range,
     parse_duration,
     parse_int,
     parse_percent,
@@ -27,12 +28,37 @@ _GOAL_430_TRIPLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Classic HME ZOOM text Shift Report (e.g. Store #10912):
+# Average Time =     3:49
+# Total Cars   =    107
+# Cars >= 04:30= 29%    31
+_TEXT_AVG_TIME_RE = re.compile(
+    r"\bAverage\s+Time\s*=\s*(\d{1,2}:\d{2}(?::\d{2})?)\b",
+    re.IGNORECASE,
+)
+_TEXT_TOTAL_CARS_RE = re.compile(
+    r"\bTotal\s+Cars\s*=\s*(\d[\d,]*)\b",
+    re.IGNORECASE,
+)
+_TEXT_CARS_GE_430_RE = re.compile(
+    r"\bCars\s*>=\s*(0?4:30)\s*=\s*(\d+(?:\.\d+)?)%\s+(\d[\d,]*)\b",
+    re.IGNORECASE,
+)
+
 _GOAL_430_TOKEN_RE = re.compile(r"^0?4:30$")
-_STORE_HEADER_RE = re.compile(r"\bStore\s*:\s*#?\s*(\d{4,6})\b", re.IGNORECASE)
+_STORE_HEADER_RE = re.compile(r"\bStore\s*#?\s*:?\s*#?\s*(\d{4,6})\b", re.IGNORECASE)
 _DATE_RANGE_RE = re.compile(
     r"Date(?:\s+Range)?\s*:?\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))"
     r"\s+to\s+"
     r"(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))",
+    re.IGNORECASE,
+)
+_FROM_LINE_RE = re.compile(
+    r"\bFrom\s*:\s*(?:[A-Za-z]{3}\s+)?(\d{1,2}/\d{1,2}/\d{2,4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|A|P))",
+    re.IGNORECASE,
+)
+_TO_LINE_RE = re.compile(
+    r"\bTo\s*:\s*(?:[A-Za-z]{3}\s+)?(\d{1,2}/\d{1,2}/\d{2,4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|A|P))",
     re.IGNORECASE,
 )
 _PRINT_DATE_RE = re.compile(
@@ -69,15 +95,23 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
             score += 0.45
         if "lane total" in text_lower:
             score += 0.25
-        if "total cars" in text_lower and "avg time" in text_lower:
+        if "total cars" in text_lower and ("avg time" in text_lower or "average time" in text_lower):
             score += 0.2
         if "cars >= goal d" in text_lower or "cars >=goal d" in text_lower:
             score += 0.1
-        if ("day report" in text_lower or "daypart summary report" in text_lower) and (
+        if "cars >= 04:30" in text_lower or "cars >= 4:30" in text_lower:
+            score += 0.25
+        if (
+            "day report" in text_lower
+            or "daypart summary report" in text_lower
+            or "shift summary report" in text_lower
+        ) and (
             "menu board" in text_lower or "menu" in text_lower or "lane statistics" in text_lower
         ):
             score += 0.15
-        if "summary_dp" in name_lower or "zoom" in name_lower:
+        if re.search(r"\bshift\s*[12]\s+report\b", text_lower):
+            score += 0.15
+        if "summary_dp" in name_lower or "summary_shift" in name_lower or "zoom" in name_lower:
             score += 0.1
 
         return round(min(score, 1.0), 4)
@@ -224,6 +258,21 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
 
         return None, None, None, None
 
+    @staticmethod
+    def _extract_lane_total_block(doc: ParsedPdfDocument) -> str:
+        """Return text within the 'Lane Total' block (excluding 'Lane Total 2' / 'Longest Times')."""
+        lines = doc.lines
+        for idx, line in enumerate(lines):
+            if _is_lane_total_label(line):
+                block: list[str] = []
+                for sub in lines[idx + 1 :]:
+                    low = sub.strip().lower()
+                    if low.startswith("lane total 2") or low.startswith("longest times") or low.startswith("menu"):
+                        break
+                    block.append(sub)
+                return "\n".join(block)
+        return doc.full_text
+
     def _extract_summary_from_lines(
         self, doc: ParsedPdfDocument
     ) -> tuple[int | None, str | None]:
@@ -232,11 +281,21 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
             match = _LANE_TOTAL_SUMMARY_RE.match(normalized)
             if match:
                 return parse_int(match.group(1)), match.group(2).strip()
+
+        # Classic text HME Shift Report fallback (key = value across multiple lines)
+        block = self._extract_lane_total_block(doc)
+        avg_m = _TEXT_AVG_TIME_RE.search(block)
+        cars_m = _TEXT_TOTAL_CARS_RE.search(block)
+        if avg_m or cars_m:
+            return (
+                parse_int(cars_m.group(1)) if cars_m else None,
+                avg_m.group(1).strip() if avg_m else None,
+            )
         return None, None
 
     def _extract_goal_430_from_lines(
         self, doc: ParsedPdfDocument
-    ) -> tuple[int | None, float | None, str | None]:
+    ) -> tuple[int | None, float | None, str | None, str | None]:
         for line in doc.lines:
             normalized = " ".join(line.split())
             if not normalized.lower().startswith("lane total"):
@@ -247,9 +306,21 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
             matches = _GOAL_430_TRIPLE_RE.findall(normalized)
             if matches:
                 goal_raw, cars_raw, pct_raw = matches[-1]
-                return parse_int(cars_raw), parse_percent(pct_raw), goal_raw.strip()
+                return parse_int(cars_raw), parse_percent(pct_raw), goal_raw.strip(), None
 
-        return None, None, None
+        # Classic text HME Shift Report: "Cars >= 04:30= 29%    31"
+        block = self._extract_lane_total_block(doc)
+        text_m = _TEXT_CARS_GE_430_RE.search(block)
+        if text_m:
+            goal_raw, pct_raw, cars_raw = text_m.group(1), text_m.group(2), text_m.group(3)
+            return (
+                parse_int(cars_raw),
+                parse_percent(pct_raw),
+                goal_raw.strip(),
+                "Cars >= 04:30",
+            )
+
+        return None, None, None, None
 
     def extract(
         self,
@@ -262,8 +333,14 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
         store_name = f"Store #{store_code}" if store_code else None
 
         range_match = _DATE_RANGE_RE.search(doc.full_text)
-        date_range_start = range_match.group(1).strip() if range_match else None
-        date_range_end = range_match.group(2).strip() if range_match else None
+        if range_match:
+            date_range_start = range_match.group(1).strip()
+            date_range_end = range_match.group(2).strip()
+        else:
+            from_m = _FROM_LINE_RE.search(doc.full_text)
+            to_m = _TO_LINE_RE.search(doc.full_text)
+            date_range_start = from_m.group(1).strip() if from_m else None
+            date_range_end = to_m.group(1).strip() if to_m else None
 
         print_match = _PRINT_DATE_RE.search(doc.full_text)
         print_date_raw = print_match.group(1).strip() if print_match else None
@@ -284,15 +361,28 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
 
         cars_over_430, cars_over_430_pct, goal_threshold, goal_group = self._extract_goal_430_from_tables(doc)
         if cars_over_430 is None:
-            line_over, line_pct, line_goal = self._extract_goal_430_from_lines(doc)
+            line_over, line_pct, line_goal, line_group = self._extract_goal_430_from_lines(doc)
             cars_over_430 = line_over
             cars_over_430_pct = cars_over_430_pct if cars_over_430_pct is not None else line_pct
             goal_threshold = goal_threshold or line_goal
+            goal_group = goal_group or line_group
 
         avg_parts = parse_duration(avg_time_raw)
 
-        # Infer shift from filename or PDF content only (leave None so Subject->Body->Filename->PDF works)
-        pdf_shift = extract_shift_type_from_text(filename) or extract_shift_type_from_text(doc.full_text)
+        # Infer shift from filename, PDF content, or Date Range/From-To timestamps
+        pdf_shift = (
+            extract_shift_type_from_text(filename)
+            or extract_shift_type_from_text(doc.full_text)
+            or infer_shift_from_time_range(date_range_start, date_range_end)
+        )
+
+        text_lower = doc.full_text.lower()
+        if "shift summary report" in text_lower:
+            report_title = "HME ZOOM Nitro Summary Shift Report"
+        elif re.search(r"\bshift\s*[12]\s+report\b", text_lower) and "goal statistics" not in text_lower:
+            report_title = "HME ZOOM Shift Report"
+        else:
+            report_title = self.report_title
 
         warnings: list[str] = []
         if avg_parts is None:
@@ -307,7 +397,7 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
 
         return ExtractionResult(
             report_type=self.report_type,
-            report_title=self.report_title,
+            report_title=report_title,
             confidence=confidence,
             store_code=store_code,
             store_name=store_name,

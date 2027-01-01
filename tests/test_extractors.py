@@ -229,3 +229,49 @@ def test_hme_zoom_nitro_extracts_0430_from_any_goal_column_and_percent():
     assert result.extracted_data["goal_d_threshold"] == "04:30"
     assert result.extracted_data["cars_over_goal_percent"] == 11.0
     assert result.extracted_data["goal_430_source_group"] == "Cars < Goal B"
+
+
+def test_hme_zoom_classic_shift_report_text_extraction():
+    from app.extractors.hme_zoom_extractor import HmeZoomNitroExtractor
+    from app.extractors.pdf_reader import ParsedPdfDocument
+
+    text = (
+        "Shift 2 Report\n"
+        "--------------------\n"
+        "THU 12/31/26   09:30:10P\n"
+        "Store # :      10912\n"
+        "From:THU 12/31/26 04:00P\n"
+        "To  :THU 12/31/26 10:29P\n\n"
+        "Lane Total\n"
+        "------\n"
+        "Average Time =     3:49\n"
+        "Total Cars   =    107\n"
+        "Cars < A    = 22%    24\n"
+        "Cars < B    = 14%    15\n"
+        "Cars < C    = 15%    16\n"
+        "Cars < 04:30= 20%    21\n"
+        "Cars >= 04:30= 29%    31\n"
+        "Longest Times:\n"
+        "12/31/26 05:28:01P 7:04\n"
+    )
+    doc = ParsedPdfDocument(
+        page_count=1,
+        full_text=text,
+        pages_text=[text],
+        tables=[],
+        lines=[line.strip() for line in text.splitlines() if line.strip()],
+    )
+    extractor = HmeZoomNitroExtractor()
+    score = extractor.can_handle(doc, "email_shift_report.txt")
+    assert score >= 0.7
+
+    res = extractor.extract(doc, filename="email_shift_report.txt")
+    assert res.report_type == "hme_zoom_nitro_day_report"
+    assert res.store_code == "10912"
+    assert res.report_date == date(2026, 12, 31)
+    assert res.mapped_shift.shift_type == "Shift 2"
+    assert res.mapped_shift.shift_minutes == 3
+    assert res.mapped_shift.shift_seconds == 49
+    assert res.mapped_shift.cars_over_430 == 31
+    assert res.mapped_shift.cars_over_430_total == 107
+    assert res.mapped_shift.cars_over_430_percent == 29.0

@@ -5,10 +5,12 @@ from datetime import date
 from app.utils.parsers import (
     average_durations,
     extract_email_context,
+    extract_shift_type_from_text,
     extract_store_code_from_text,
     extract_store_header,
     get_front_timer_column_for_store,
     infer_shift_from_hourly_rows,
+    infer_shift_from_time_range,
     is_hour_in_shift_window,
     parse_currency,
     parse_duration,
@@ -223,3 +225,45 @@ def test_extract_email_context():
     )
     assert ctx_alias["store_code"] == "10912"
     assert ctx_alias["shift_type"] == "Shift 1"
+
+
+def test_hme_shift_and_store_identification_edge_cases():
+    # Metter / Jasper body phrasing for Shift 1/2 and Daypart 1/2
+    assert (
+        extract_shift_type_from_text("Please see the attached PDF for the Summary report by Shift 1.")
+        == "Shift 1"
+    )
+    assert (
+        extract_shift_type_from_text("Please see the attached PDF for the Summary report by Shift 2.")
+        == "Shift 2"
+    )
+    assert (
+        extract_shift_type_from_text("Please see the attached PDF for the Summary report by Daypart 1.")
+        == "Shift 1"
+    )
+    assert (
+        extract_shift_type_from_text("Please see the attached PDF for the Summary report by Daypart 2.")
+        == "Shift 2"
+    )
+    # Explicit Shift 2 beats soft "morning" greeting
+    assert (
+        extract_shift_type_from_text("Good morning, please see the attached PDF for Summary report by Shift 2.")
+        == "Shift 2"
+    )
+    # Ambiguous generic "Shift Report" in subject returns None
+    assert extract_shift_type_from_text("HME ZOOM: Dairy Queen #10912 - Shift Report") is None
+    assert extract_shift_type_from_text("1st Shift Summary") == "Shift 1"
+    assert extract_shift_type_from_text("2nd Shift Summary") == "Shift 2"
+
+    # Store # : 10912 (hash before colon) and subject formats
+    assert extract_store_code_from_text("Store # :      10912", allow_bare_five_digit=False) == "10912"
+    assert extract_store_code_from_text("HME ZOOM: Dairy Queen #10912 - Shift Report") == "10912"
+    assert extract_store_code_from_text("HME ZOOM Nitro: Summary Shift Report for DQ Metter #43246") == "43246"
+    assert extract_store_code_from_text("HME ZOOM Nitro: Summary Shift Report for DQ Jasper #13129") == "13129"
+
+    # Short date + single-letter A/P meridiem + time range inference
+    assert parse_report_date("THU 12/31/26   09:30:10P") == date(2026, 12, 31)
+    assert parse_time_to_minutes("10:30A") == 630
+    assert parse_time_to_minutes("04:00P") == 960
+    assert infer_shift_from_time_range("THU 12/31/26 10:30A", "THU 12/31/26 03:59P") == "Shift 1"
+    assert infer_shift_from_time_range("THU 12/31/26 04:00P", "THU 12/31/26 10:29P") == "Shift 2"

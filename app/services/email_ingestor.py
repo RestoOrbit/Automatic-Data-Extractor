@@ -18,15 +18,27 @@ logger = get_logger(__name__)
 _MAX_BODY_CHARS = 20_000
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_TEXT_REPORT_HINT_RE = re.compile(
+    r"(?:\blane\s+total\b.*(?:\baverage\s+time\b|\btotal\s+cars\b))|(?:\bshift\s*[12]\s+report\b.*\blane\s+total\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _looks_like_text_report(text: str) -> bool:
+    """Return True if a plain-text body/attachment contains a supported text report (e.g. HME Shift Report)."""
+    if not text:
+        return False
+    return bool(_TEXT_REPORT_HINT_RE.search(text))
 
 
 @dataclass
 class EmailPdfAttachment:
-    """In-memory PDF attachment extracted from an email message."""
+    """In-memory PDF or text-report attachment extracted from an email message."""
 
     filename: str
     content: bytes
     size_bytes: int
+    content_type: str = "application/pdf"
 
 
 @dataclass
@@ -189,6 +201,7 @@ class EmailIngestor:
                         received_at = None
 
                 attachments: list[EmailPdfAttachment] = []
+                text_attachments: list[EmailPdfAttachment] = []
                 for part in msg.walk():
                     if part.is_multipart():
                         continue
@@ -201,20 +214,52 @@ class EmailIngestor:
                         or filename.lower().endswith(".pdf")
                         or ("attachment" in disposition and filename.lower().endswith(".pdf"))
                     )
-                    if not is_pdf:
+                    if is_pdf:
+                        payload = part.get_payload(decode=True)
+                        if payload:
+                            attachments.append(
+                                EmailPdfAttachment(
+                                    filename=filename or f"email_{uid_str}.pdf",
+                                    content=payload,
+                                    size_bytes=len(payload),
+                                    content_type="application/pdf",
+                                )
+                            )
                         continue
 
-                    payload = part.get_payload(decode=True)
-                    if payload:
-                        attachments.append(
-                            EmailPdfAttachment(
-                                filename=filename or f"email_{uid_str}.pdf",
-                                content=payload,
-                                size_bytes=len(payload),
+                    is_txt_attachment = (
+                        "attachment" in disposition or bool(filename)
+                    ) and (
+                        filename.lower().endswith(".txt")
+                        or (content_type == "text/plain" and "attachment" in disposition)
+                    )
+                    if is_txt_attachment:
+                        payload = part.get_payload(decode=True)
+                        if payload:
+                            text_attachments.append(
+                                EmailPdfAttachment(
+                                    filename=filename or f"email_{uid_str}.txt",
+                                    content=payload,
+                                    size_bytes=len(payload),
+                                    content_type="text/plain",
+                                )
                             )
-                        )
 
                 body = _extract_email_body(msg)
+
+                if not attachments:
+                    if text_attachments:
+                        attachments = text_attachments
+                    elif _looks_like_text_report(body):
+                        body_bytes = body.encode("utf-8")
+                        attachments = [
+                            EmailPdfAttachment(
+                                filename=f"email_{uid_str}_report.txt",
+                                content=body_bytes,
+                                size_bytes=len(body_bytes),
+                                content_type="text/plain",
+                            )
+                        ]
 
                 if attachments:
                     results.append(

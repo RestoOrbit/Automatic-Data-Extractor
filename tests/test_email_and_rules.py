@@ -430,3 +430,145 @@ async def test_hme_zoom_email_uses_subject_then_body_then_filename_hierarchy():
     assert all(j["mapped_shift_payload"]["shift_seconds"] == 15 for j in recorded_jobs)
     assert all(j["mapped_shift_payload"]["cars_over_430"] == 8 for j in recorded_jobs)
     assert all(j["mapped_shift_payload"]["cars_over_430_total"] == 220 for j in recorded_jobs)
+
+
+@pytest.mark.asyncio
+async def test_hme_zoom_shift_report_metter_jasper_and_ellijay_plain_text():
+    settings = Settings(
+        ENV="test",
+        IMAP_ENABLED=True,
+        IMAP_USER="reports@restoorbit.com",
+        IMAP_PASSWORD="app-password",
+        IMAP_SENDER_FILTER="noreply@parpos.com, zoom@hmeqsr.com",
+        IMAP_MOVE_PROCESSED_FOLDER="",
+    )
+
+    # 1) Metter #43246 Summary Shift Report (Shift 1 & Shift 2)
+    msg_metter_s1 = EmailMessage()
+    msg_metter_s1["Subject"] = "HME ZOOM Nitro: Summary Shift Report for DQ Metter #43246"
+    msg_metter_s1["From"] = "HME ZOOM Nitro <zoom@hmeqsr.com>"
+    msg_metter_s1.set_content("Please see the attached PDF for the Summary report by Shift 1.")
+    msg_metter_s1.add_attachment(
+        build_hme_zoom_day_report_pdf(store_code="43246"),
+        maintype="application",
+        subtype="pdf",
+        filename="123126_43246_Summary_Shift_Shift 1.pdf",
+    )
+
+    # 2) Jasper #13129 Summary Shift Report (Shift 2)
+    msg_jasper_s2 = EmailMessage()
+    msg_jasper_s2["Subject"] = "HME ZOOM Nitro: Summary Shift Report for DQ Jasper #13129"
+    msg_jasper_s2["From"] = "HME ZOOM Nitro <zoom@hmeqsr.com>"
+    msg_jasper_s2.set_content("Please see the attached PDF for the Summary report by Shift 2.")
+    msg_jasper_s2.add_attachment(
+        build_hme_zoom_day_report_pdf(store_code="13129"),
+        maintype="application",
+        subtype="pdf",
+        filename="123126_13129_Summary_Shift_Shift 2.pdf",
+    )
+
+    # 3) Ellijay #10912 Classic HME ZOOM Shift Report in email body (no PDF attachment)
+    msg_ellijay_s1 = EmailMessage()
+    msg_ellijay_s1["Subject"] = "HME ZOOM: Dairy Queen #10912 - Shift Report"
+    msg_ellijay_s1["From"] = "zoom@hmeqsr.com"
+    msg_ellijay_s1.set_content(
+        "Shift 1 Report\n"
+        "--------------------\n"
+        "THU 12/31/26   04:00:03P\n"
+        "Store # :      10912\n"
+        "From:THU 12/31/26 10:30A\n"
+        "To  :THU 12/31/26 03:59P\n\n"
+        "Lane Total\n"
+        "------\n"
+        "Average Time =     3:12\n"
+        "Total Cars   =    88\n"
+        "Cars < A    = 25%    22\n"
+        "Cars < 04:30= 65%    57\n"
+        "Cars >= 04:30= 10%    9\n"
+    )
+
+    msg_ellijay_s2 = EmailMessage()
+    msg_ellijay_s2["Subject"] = "HME ZOOM: Dairy Queen #10912 - Shift Report"
+    msg_ellijay_s2["From"] = "zoom@hmeqsr.com"
+    msg_ellijay_s2.set_content(
+        "Shift 2 Report\n"
+        "--------------------\n"
+        "THU 12/31/26   09:30:10P\n"
+        "Store # :      10912\n"
+        "From:THU 12/31/26 04:00P\n"
+        "To  :THU 12/31/26 10:29P\n\n"
+        "Lane Total\n"
+        "------\n"
+        "Average Time =     3:49\n"
+        "Total Cars   =    107\n"
+        "Cars < A    = 22%    24\n"
+        "Cars < B    = 14%    15\n"
+        "Cars < C    = 15%    16\n"
+        "Cars < 04:30= 20%    21\n"
+        "Cars >= 04:30= 29%    31\n"
+        "Longest Times:\n"
+        "12/31/26 05:28:01P 7:04\n"
+    )
+
+    raw_map = {
+        b"101": msg_metter_s1.as_bytes(),
+        b"102": msg_jasper_s2.as_bytes(),
+        b"103": msg_ellijay_s1.as_bytes(),
+        b"104": msg_ellijay_s2.as_bytes(),
+    }
+
+    class MultiHmeImapClient:
+        def select(self, mailbox, readonly=False):
+            return "OK", [b"1"]
+
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b"101 102 103 104"]
+            if command == "fetch":
+                return "OK", [(b"fetch", raw_map[args[0]])]
+            return "OK", []
+
+        def close(self):
+            return "OK", []
+
+        def logout(self):
+            return "BYE", []
+
+    ingestor = EmailIngestor(settings)
+    ingestor._connect = MagicMock(return_value=MultiHmeImapClient())  # type: ignore[method-assign]
+
+    pipeline = ExtractionPipeline(MagicMock(), settings)
+    pipeline._find_duplicate_job = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    recorded_jobs: list[dict] = []
+
+    async def _capture_job(**kwargs):
+        recorded_jobs.append(kwargs)
+        return uuid4()
+
+    pipeline._record_job = _capture_job  # type: ignore[method-assign]
+
+    summary = await pipeline.poll_and_process_inbox(ingestor, auto_import=False)
+    assert summary["messages_scanned"] == 4
+    assert summary["pdfs_processed"] == 4
+    assert summary["pdfs_failed"] == 0
+
+    assert [j["mapped_shift_payload"]["store_code"] for j in recorded_jobs] == [
+        "43246",
+        "13129",
+        "10912",
+        "10912",
+    ]
+    assert [j["shift_type"] for j in recorded_jobs] == [
+        "Shift 1",
+        "Shift 2",
+        "Shift 1",
+        "Shift 2",
+    ]
+
+    ellijay_s2 = recorded_jobs[3]["mapped_shift_payload"]
+    assert ellijay_s2["shift_date"] == "2026-12-31"
+    assert ellijay_s2["shift_minutes"] == 3
+    assert ellijay_s2["shift_seconds"] == 49
+    assert ellijay_s2["cars_over_430"] == 31
+    assert ellijay_s2["cars_over_430_total"] == 107
+    assert ellijay_s2["cars_over_430_percent"] == 29.0

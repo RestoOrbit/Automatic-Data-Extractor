@@ -24,7 +24,7 @@ _CURRENCY_RE = re.compile(r"[-+]?\$?\s*([\d,]+(?:\.\d+)?)")
 _PERCENT_RE = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*%?")
 _STORE_CODE_RE = re.compile(r"\b(\d{4,6})\s*[-–]\s*([A-Za-z][A-Za-z0-9 ,.&'-]*)")
 _STORE_HASH_RE = re.compile(r"#\s*(\d{4,6})\b")
-_STORE_LABEL_RE = re.compile(r"\bstore\s*:?\s*#?\s*(\d{4,6})\b", re.IGNORECASE)
+_STORE_LABEL_RE = re.compile(r"\bstore\s*#?\s*:?\s*#?\s*(\d{4,6})\b", re.IGNORECASE)
 _STORE_FIVE_DIGIT_RE = re.compile(r"(?:^|[\s_\-\[\(+:/])(\d{5})(?=$|[\s_\-\]\),.:/@])")
 _LONG_DATE_RE = re.compile(
     r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+"
@@ -32,20 +32,32 @@ _LONG_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+_SHORT_NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{2})\b")
 _ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _COMPACT_MMDDYY_RE = re.compile(r"(?:^|[^0-9])(\d{2})(\d{2})(\d{2})(?:_|[^0-9]|$)")
 _DATE_RANGE_START_RE = re.compile(
     r"date\s*range\s*:\s*(\d{1,2}/\d{1,2}/\d{4})\b",
     re.IGNORECASE,
 )
-_TIME_TOKEN_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?\b", re.IGNORECASE)
+_TIME_TOKEN_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM|A|P)?(?![A-Za-z])", re.IGNORECASE)
 
-_SHIFT_1_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:shift[\s_-]*1|daypart[\s_-]*1|dp[\s_-]*1|morning(?:\s+shift)?|am[\s_-]+shift|lunch(?:\s+shift)?)(?![A-Za-z0-9])",
+# Strong explicit shift/daypart tokens (always take precedence over soft time-of-day words)
+_STRONG_SHIFT_1_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:shift[\s_:#-]*1|daypart[\s_:#-]*1|dp[\s_:#-]*1|(?:1st|first)[\s_-]*shift)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-_SHIFT_2_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:shift[\s_-]*2|daypart[\s_-]*2|dp[\s_-]*2|evening(?:\s+shift)?|pm[\s_-]+shift|dinner(?:\s+shift)?|night(?:\s+shift)?)(?![A-Za-z0-9])",
+_STRONG_SHIFT_2_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:shift[\s_:#-]*2|daypart[\s_:#-]*2|dp[\s_:#-]*2|(?:2nd|second)[\s_-]*shift)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+# Soft time-of-day hints used only when no explicit Shift/Daypart number is present
+_SOFT_SHIFT_1_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:morning(?:\s+shift)?|am[\s_-]+shift|lunch(?:\s+shift)?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_SOFT_SHIFT_2_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:evening(?:\s+shift)?|pm[\s_-]+shift|dinner(?:\s+shift)?|night(?:\s+shift)?)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -220,6 +232,10 @@ def parse_time_to_minutes(raw: str | None) -> int | None:
     hour = int(match.group(1))
     minute = int(match.group(2))
     ampm = (match.group(3) or "").upper()
+    if ampm == "A":
+        ampm = "AM"
+    elif ampm == "P":
+        ampm = "PM"
 
     if minute < 0 or minute >= 60:
         return None
@@ -432,6 +448,18 @@ def parse_report_date(text: str, *, allow_compact_mmddyy: bool = False) -> date 
         except ValueError:
             pass
 
+    short_num_match = _SHORT_NUMERIC_DATE_RE.search(text)
+    if short_num_match:
+        month, day, yy = (
+            int(short_num_match.group(1)),
+            int(short_num_match.group(2)),
+            int(short_num_match.group(3)),
+        )
+        try:
+            return date(2000 + yy, month, day)
+        except ValueError:
+            pass
+
     if allow_compact_mmddyy:
         compact_match = _COMPACT_MMDDYY_RE.search(text)
         if compact_match:
@@ -488,13 +516,52 @@ def extract_store_code_from_text(
     return None
 
 
+def _pick_earliest_shift_match(
+    text: str,
+    pat1: re.Pattern[str],
+    pat2: re.Pattern[str],
+) -> str | None:
+    m1 = pat1.search(text)
+    m2 = pat2.search(text)
+    if m1 and m2:
+        return "Shift 1" if m1.start() <= m2.start() else "Shift 2"
+    if m1:
+        return "Shift 1"
+    if m2:
+        return "Shift 2"
+    return None
+
+
 def extract_shift_type_from_text(text: str | None) -> str | None:
-    """Detect 'Shift 1' or 'Shift 2' from text hints (Shift/Daypart/DP/Morning/Evening/AM/PM)."""
+    """Detect 'Shift 1' or 'Shift 2' from text hints, preferring explicit Shift/Daypart numbers."""
     if not text:
         return None
-    if _SHIFT_1_RE.search(text):
+    strong = _pick_earliest_shift_match(text, _STRONG_SHIFT_1_RE, _STRONG_SHIFT_2_RE)
+    if strong:
+        return strong
+    return _pick_earliest_shift_match(text, _SOFT_SHIFT_1_RE, _SOFT_SHIFT_2_RE)
+
+
+def infer_shift_from_time_range(
+    start_raw: str | None,
+    end_raw: str | None,
+    *,
+    shift2_start_min: int = 960,
+) -> str | None:
+    """Infer 'Shift 1' vs 'Shift 2' from a report's start/end timestamps (e.g. 10:30 AM - 3:59 PM)."""
+    start_min = parse_time_to_minutes(start_raw)
+    end_min = parse_time_to_minutes(end_raw)
+    if start_min is None and end_min is None:
+        return None
+
+    if start_min is not None and end_min is not None and end_min < start_min:
+        end_min += 1440
+
+    if start_min is not None and start_min >= shift2_start_min - 30:
+        return "Shift 2"
+    if end_min is not None and end_min <= shift2_start_min + 15:
         return "Shift 1"
-    if _SHIFT_2_RE.search(text):
+    if end_min is not None and end_min >= shift2_start_min + 60:
         return "Shift 2"
     return None
 

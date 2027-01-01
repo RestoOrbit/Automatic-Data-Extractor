@@ -531,6 +531,15 @@ class ShiftImporter:
                 hourly_rows=hourly_rows if isinstance(hourly_rows, list) else None,
                 shift2_start_min=s2_start_min,
             )
+            if not extraction.extracted_data.get("shift_matched_via") and not shift_type_override:
+                if extraction.mapped_shift.shift_type == target_shift:
+                    extraction.extracted_data["shift_matched_via"] = "pdf_shift"
+                elif isinstance(hourly_rows, list) and hourly_rows and infer_shift_from_hourly_rows(
+                    hourly_rows, shift2_start_min=s2_start_min
+                ) == target_shift:
+                    extraction.extracted_data["shift_matched_via"] = "hourly_rows"
+                else:
+                    extraction.extracted_data["shift_matched_via"] = "default"
 
             # Recompute shift-window totals & Front Timer strictly using the store's configured shift_schedule
             recompute_extraction_for_store_schedule(

@@ -8,9 +8,9 @@ from typing import Any, Literal
 from uuid import UUID
 
 from app.core.config import Settings
-from app.core.exceptions import UnsupportedReportError
+from app.core.exceptions import BadRequestError, UnsupportedReportError
 from app.core.logging import get_logger
-from app.core.security import validate_pdf_bytes
+from app.core.security import PDF_MAGIC_HEADER, validate_pdf_bytes
 from app.db.pool import DatabasePool
 from app.extractors import (
     GenericRuleExtractor,
@@ -310,6 +310,33 @@ class ExtractionPipeline:
         except Exception as exc:
             logger.debug("email_notification_insert_skipped", error=str(exc))
 
+    @staticmethod
+    def _is_plain_text_payload(content: bytes, filename: str) -> bool:
+        if content[:64].lstrip().startswith(PDF_MAGIC_HEADER):
+            return False
+        return filename.lower().endswith(".txt")
+
+    def _parse_document_bytes(self, content: bytes, filename: str) -> ParsedPdfDocument:
+        if self._is_plain_text_payload(content, filename):
+            if not content:
+                raise BadRequestError(f"Text report '{filename}' is empty")
+            if len(content) > self._settings.max_pdf_size_bytes:
+                raise BadRequestError(f"Text report '{filename}' exceeds maximum allowed size")
+            text = content.decode("utf-8", errors="replace").strip()
+            if not text:
+                raise BadRequestError(f"Text report '{filename}' contains no extractable text")
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            return ParsedPdfDocument(
+                page_count=1,
+                full_text=text,
+                pages_text=[text],
+                tables=[],
+                lines=lines,
+            )
+
+        validate_pdf_bytes(content, filename, self._settings.max_pdf_size_bytes)
+        return read_pdf_document(content, filename=filename)
+
     async def _prepare_pdf(
         self,
         pdf_bytes: bytes,
@@ -323,9 +350,10 @@ class ExtractionPipeline:
         persist_job: bool,
         email_meta: dict[str, Any] | None,
     ) -> _PreparedPdf:
-        """Validate, deduplicate, parse PDF, and run matching extractor."""
+        """Validate, deduplicate, parse PDF/text report, and run matching extractor."""
         started = time.perf_counter()
-        validate_pdf_bytes(pdf_bytes, filename, self._settings.max_pdf_size_bytes)
+        if not self._is_plain_text_payload(pdf_bytes, filename):
+            validate_pdf_bytes(pdf_bytes, filename, self._settings.max_pdf_size_bytes)
         digest = sha256_bytes(pdf_bytes)
 
         if deduplicate and persist_job:
@@ -383,7 +411,7 @@ class ExtractionPipeline:
                     ),
                 )
 
-        doc = read_pdf_document(pdf_bytes, filename=filename)
+        doc = self._parse_document_bytes(pdf_bytes, filename=filename)
         extractor, score = self._registry.resolve(doc, filename)
         extraction: ExtractionResult | None = None
 
