@@ -48,9 +48,9 @@ _TEXT_CARS_GE_430_RE = re.compile(
 _GOAL_430_TOKEN_RE = re.compile(r"^0?4:30$")
 _STORE_HEADER_RE = re.compile(r"\bStore\s*#?\s*:?\s*#?\s*(\d{4,6})\b", re.IGNORECASE)
 _DATE_RANGE_RE = re.compile(
-    r"Date(?:\s+Range)?\s*:?\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))"
+    r"Date(?:\s+Range)?\s*:?\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM))"
     r"\s+to\s+"
-    r"(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))",
+    r"(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM))",
     re.IGNORECASE,
 )
 _FROM_LINE_RE = re.compile(
@@ -62,7 +62,7 @@ _TO_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _PRINT_DATE_RE = re.compile(
-    r"Print\s+Date\s*:\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM))",
+    r"Print\s+Date\s*:?\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM))",
     re.IGNORECASE,
 )
 
@@ -267,7 +267,10 @@ class HmeZoomNitroExtractor(BaseReportExtractor):
                 block: list[str] = []
                 for sub in lines[idx + 1 :]:
                     low = sub.strip().lower()
-                    if low.startswith("lane total 2") or low.startswith("longest times") or low.startswith("menu"):
+                    if re.match(
+                        r"^(?:lane\s+total\s+2|longest\s+times|menu(?:\s+board)?|greet|service|window)\b",
+                        low,
+                    ):
                         break
                     block.append(sub)
                 return "\n".join(block)

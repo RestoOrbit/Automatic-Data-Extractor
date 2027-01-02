@@ -237,7 +237,7 @@ class ExtractionPipeline:
             mapped = res.extraction.mapped_shift
             store_code = store_code or mapped.store_code
             shift_type = shift_type or mapped.shift_type
-            shift_date = shift_date or mapped.report_date
+            shift_date = shift_date or mapped.shift_date or res.extraction.report_date
 
         org_id_str = str(organization_id) if organization_id else None
 

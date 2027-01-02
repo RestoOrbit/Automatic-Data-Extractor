@@ -22,6 +22,26 @@ _TEXT_REPORT_HINT_RE = re.compile(
     r"(?:\blane\s+total\b.*(?:\baverage\s+time\b|\btotal\s+cars\b))|(?:\bshift\s*[12]\s+report\b.*\blane\s+total\b)",
     re.IGNORECASE | re.DOTALL,
 )
+_HME_DAY_REPORT_SUBJECT_RE = re.compile(
+    r"\b(?:summary\s+)?day\s+report\b",
+    re.IGNORECASE,
+)
+_HME_SUMMARY_BY_DAY_BODY_RE = re.compile(
+    r"\bsummary\s+report\s+by\s+day\b(?!part)",
+    re.IGNORECASE,
+)
+_HME_FULL_DAY_BODY_RE = re.compile(
+    r"(?:^|\n)\s*(?:day\s+summary\s+report|day\s+report)\b",
+    re.IGNORECASE,
+)
+_HME_SHIFT_1_OR_2_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:shift[\s_:#-]*[12]|daypart[\s_:#-]*[12]|dp[\s_:#-]*[12]|(?:1st|first|2nd|second)[\s_-]*shift)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_HME_NON_SHIFT12_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:shift|daypart|dp)[\s_:#-]*[3-9]\b",
+    re.IGNORECASE,
+)
 
 
 def _looks_like_text_report(text: str) -> bool:
@@ -29,6 +49,39 @@ def _looks_like_text_report(text: str) -> bool:
     if not text:
         return False
     return bool(_TEXT_REPORT_HINT_RE.search(text))
+
+
+def _is_hme_zoom_email(sender: str, subject: str) -> bool:
+    """Return True only for HME ZOOM / HME ZOOM Nitro emails (never PAR POS or other senders)."""
+    sender_lower = (sender or "").lower()
+    subject_lower = (subject or "").lower()
+    return (
+        "hmeqsr.com" in sender_lower
+        or "hme zoom" in sender_lower
+        or "hme zoom" in subject_lower
+    )
+
+
+def _should_ignore_hme_email(sender: str, subject: str, body: str = "") -> bool:
+    """Ignore full-day HME ZOOM 'Summary Day Report' and non-Shift-1/2 HME reports.
+
+    All stores fetch only Shift 1 and Shift 2 HME ZOOM reports (Daypart 1 / Daypart 2 or Shift 1 / Shift 2).
+    """
+    if not _is_hme_zoom_email(sender, subject):
+        return False
+
+    if _HME_DAY_REPORT_SUBJECT_RE.search(subject or ""):
+        return True
+    if _HME_SUMMARY_BY_DAY_BODY_RE.search(body or ""):
+        return True
+
+    combined = f"{subject or ''}\n{body or ''}"
+    if _HME_NON_SHIFT12_RE.search(combined) and not _HME_SHIFT_1_OR_2_RE.search(combined):
+        return True
+    if _HME_FULL_DAY_BODY_RE.search(body or "") and not _HME_SHIFT_1_OR_2_RE.search(combined):
+        return True
+
+    return False
 
 
 @dataclass
@@ -191,6 +244,15 @@ class EmailIngestor:
                     continue
                 if subject_filter and subject_filter not in subject.lower():
                     continue
+                if _should_ignore_hme_email(sender, subject):
+                    logger.info(
+                        "hme_email_ignored",
+                        uid=uid_str,
+                        sender=sender,
+                        subject=subject,
+                        reason="full_day_or_non_shift_report_subject",
+                    )
+                    continue
 
                 received_at = None
                 raw_date = msg.get("Date")
@@ -247,9 +309,24 @@ class EmailIngestor:
 
                 body = _extract_email_body(msg)
 
+                if _should_ignore_hme_email(sender, subject, body):
+                    logger.info(
+                        "hme_email_ignored",
+                        uid=uid_str,
+                        sender=sender,
+                        subject=subject,
+                        reason="full_day_or_non_shift_report_body",
+                    )
+                    continue
+
                 if not attachments:
-                    if text_attachments:
-                        attachments = text_attachments
+                    matching_txt = [
+                        att
+                        for att in text_attachments
+                        if _looks_like_text_report(att.content.decode("utf-8", errors="replace"))
+                    ]
+                    if matching_txt:
+                        attachments = matching_txt
                     elif _looks_like_text_report(body):
                         body_bytes = body.encode("utf-8")
                         attachments = [
@@ -260,6 +337,8 @@ class EmailIngestor:
                                 content_type="text/plain",
                             )
                         ]
+                    elif text_attachments:
+                        attachments = text_attachments
 
                 if attachments:
                     results.append(

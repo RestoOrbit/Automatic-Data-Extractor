@@ -12,6 +12,7 @@ from app.extractors.kitchen_speed_extractor import compute_front_timer_for_windo
 from app.extractors.sales_labor_extractor import compute_sales_labor_for_windows
 from app.models.schemas import ExtractionResult, ShiftImportOutcome
 from app.utils.parsers import (
+    STORE_NAME_ALIASES,
     extract_shift_type_from_text,
     extract_store_code_from_text,
     get_front_timer_column_for_store,
@@ -277,10 +278,38 @@ class ShiftImporter:
                     rows = await cur.fetchall()
                     if len(rows) == 1:
                         return rows[0]
-                    return None
-                row = await cur.fetchone()
+                    if len(rows) > 1:
+                        return None
+                row = await cur.fetchone() if organization_id else None
                 if row:
                     return row
+
+            if store_code and store_code in STORE_NAME_ALIASES:
+                for alias in STORE_NAME_ALIASES[store_code]:
+                    alias_pattern = f"%{alias}%"
+                    if organization_id:
+                        await cur.execute(
+                            """
+                            SELECT id, organization_id, name, code, shift_schedule
+                            FROM stores
+                            WHERE name ILIKE %s AND organization_id = %s AND deleted_at IS NULL AND is_active = 1
+                            LIMIT 2
+                            """,
+                            (alias_pattern, str(organization_id)),
+                        )
+                    else:
+                        await cur.execute(
+                            """
+                            SELECT id, organization_id, name, code, shift_schedule
+                            FROM stores
+                            WHERE name ILIKE %s AND deleted_at IS NULL AND is_active = 1
+                            LIMIT 2
+                            """,
+                            (alias_pattern,),
+                        )
+                    rows = await cur.fetchall()
+                    if len(rows) == 1:
+                        return rows[0]
 
             if store_name_hint and store_name_hint.lower() != "all dq locations":
                 pattern = f"%{store_name_hint}%"
