@@ -648,10 +648,12 @@ class ShiftImporter:
                             ),
                         }
 
+                    shift_time = resolve_shift_timing(store_schedule, target_date, target_shift)
                     await cur.execute(
                         """
                         UPDATE daily_shifts SET
                           status = CASE WHEN status = 'Pending' THEN 'In Progress' ELSE status END,
+                          shift_time = CASE WHEN status = 'Submitted' THEN shift_time ELSE %s END,
                           net_sales = %s,
                           labor_cost = %s,
                           labor_percent = %s,
@@ -667,6 +669,7 @@ class ShiftImporter:
                         RETURNING id
                         """,
                         (
+                            shift_time,
                             new_net_sales,
                             new_labor_cost,
                             new_labor_percent,

@@ -277,8 +277,20 @@ _METRIC_KEY_ALIASES: dict[str, tuple[str, str]] = {
 }
 
 
+def _coerce_shift_schedule(shift_schedule: dict[str, Any] | str | None) -> dict[str, Any] | None:
+    if isinstance(shift_schedule, dict):
+        return shift_schedule
+    if isinstance(shift_schedule, str):
+        try:
+            parsed = json.loads(shift_schedule)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+    return None
+
+
 def parse_shift_window(
-    shift_schedule: dict[str, Any] | None,
+    shift_schedule: dict[str, Any] | str | None,
     shift_date: date,
     shift_type: str,
 ) -> tuple[int, int, str]:
@@ -293,9 +305,10 @@ def parse_shift_window(
     default_to = "4:00 PM" if is_shift_1 else "12:00 AM"
 
     raw_from, raw_to = default_from, default_to
-    if shift_schedule and isinstance(shift_schedule, dict):
+    schedule_dict = _coerce_shift_schedule(shift_schedule)
+    if schedule_dict:
         day_key = shift_date.strftime("%A").lower()
-        day_cfg = shift_schedule.get(day_key)
+        day_cfg = schedule_dict.get(day_key)
         if isinstance(day_cfg, dict):
             shift_cfg = day_cfg.get("shift1" if is_shift_1 else "shift2")
             if isinstance(shift_cfg, dict) and shift_cfg.get("from") and shift_cfg.get("to"):
@@ -345,9 +358,10 @@ def parse_metric_shift_window(
     is_enabled = True
     disabled_reason: str | None = None
 
-    if shift_schedule and isinstance(shift_schedule, dict):
+    schedule_dict = _coerce_shift_schedule(shift_schedule)
+    if schedule_dict:
         day_key = shift_date.strftime("%A").lower()
-        day_cfg = shift_schedule.get(day_key)
+        day_cfg = schedule_dict.get(day_key)
         if isinstance(day_cfg, dict):
             if day_cfg.get("isOpen") is False:
                 is_enabled = False
