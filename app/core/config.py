@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     AUDIT_LOG_BACKUP_COUNT: int = Field(default=10, ge=1, le=50)
     AUDIT_LOG_TIMEZONE: str = "America/New_York"
 
+    # Archived Source PDF Storage (Local Disk)
+    PDF_STORAGE_ENABLED: bool = True
+    PDF_STORAGE_DIR: str = "storage/pdfs"
+
     @field_validator("CORS_ORIGINS")
     @classmethod
     def normalize_cors(cls, value: str) -> str:

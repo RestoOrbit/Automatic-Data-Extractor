@@ -12,6 +12,7 @@ from email.utils import parsedate_to_datetime
 
 from app.core.config import Settings
 from app.core.logging import get_logger
+from app.utils.hashing import sha256_bytes
 
 logger = get_logger(__name__)
 
@@ -329,6 +330,128 @@ class EmailIngestor:
             return
         target_mailbox = mailbox or self._settings.IMAP_MAILBOX
         await asyncio.to_thread(self._mark_processed_sync, target_mailbox, uids)
+
+    def _find_attachment_sync(
+        self,
+        *,
+        message_id: str | None,
+        email_subject: str | None,
+        file_sha256: str,
+    ) -> bytes | None:
+        if not self._settings.IMAP_USER or not self._settings.IMAP_PASSWORD:
+            return None
+
+        target_digest = file_sha256.lower().strip()
+        candidate_folders: list[str] = []
+        for folder in (
+            self._settings.IMAP_MOVE_PROCESSED_FOLDER,
+            self._settings.IMAP_MAILBOX,
+            "[Gmail]/All Mail",
+        ):
+            cleaned = (folder or "").strip()
+            if cleaned and cleaned not in candidate_folders:
+                candidate_folders.append(cleaned)
+
+        client = self._connect()
+        try:
+            for folder in candidate_folders:
+                try:
+                    select_typ, _ = client.select(folder, readonly=True)
+                    if select_typ != "OK":
+                        continue
+                except Exception:
+                    continue
+
+                uids: list[bytes] = []
+                if message_id:
+                    clean_mid = message_id.strip().replace("\\", "").replace('"', "")
+                    for mid_variant in {clean_mid, clean_mid.strip("<>")}:
+                        if not mid_variant:
+                            continue
+                        try:
+                            typ, data = client.uid("search", None, "HEADER", "Message-ID", f'"{mid_variant}"')
+                            if typ == "OK" and data and data[0]:
+                                uids.extend(data[0].split())
+                        except Exception:
+                            continue
+
+                if not uids and email_subject:
+                    clean_subj = email_subject.strip().replace("\\", "").replace('"', "")
+                    # Use ASCII-safe slice for IMAP SEARCH SUBJECT compatibility
+                    ascii_subj = clean_subj.encode("ascii", errors="ignore").decode("ascii").strip()
+                    if ascii_subj:
+                        try:
+                            typ, data = client.uid("search", None, "SUBJECT", f'"{ascii_subj[:120]}"')
+                            if typ == "OK" and data and data[0]:
+                                uids.extend(data[0].split()[-5:])
+                        except Exception:
+                            pass
+
+                # Deduplicate preserving order, newest first
+                seen_uids: set[bytes] = set()
+                ordered_uids: list[bytes] = []
+                for uid_bytes in reversed(uids):
+                    if uid_bytes not in seen_uids:
+                        seen_uids.add(uid_bytes)
+                        ordered_uids.append(uid_bytes)
+
+                for uid_bytes in ordered_uids[:10]:
+                    fetch_typ, msg_data = client.uid("fetch", uid_bytes, "(RFC822)")
+                    if fetch_typ != "OK" or not msg_data:
+                        continue
+                    raw_email = None
+                    for response_part in msg_data:
+                        if isinstance(response_part, tuple):
+                            raw_email = response_part[1]
+                            break
+                    if not raw_email:
+                        continue
+
+                    msg = email.message_from_bytes(raw_email)
+                    for part in msg.walk():
+                        if part.is_multipart():
+                            continue
+                        content_type = (part.get_content_type() or "").lower()
+                        part_filename = _decode_mime_header(part.get_filename())
+                        disposition = (part.get("Content-Disposition") or "").lower()
+                        is_pdf = (
+                            content_type == "application/pdf"
+                            or part_filename.lower().endswith(".pdf")
+                            or ("attachment" in disposition and part_filename.lower().endswith(".pdf"))
+                        )
+                        if not is_pdf:
+                            continue
+                        payload = part.get_payload(decode=True)
+                        if payload and sha256_bytes(payload).lower() == target_digest:
+                            return payload
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+            try:
+                client.logout()
+            except Exception:
+                pass
+
+        return None
+
+    async def fetch_attachment_for_job(
+        self,
+        *,
+        message_id: str | None,
+        email_subject: str | None,
+        file_sha256: str,
+    ) -> bytes | None:
+        """Recover the exact original PDF bytes from IMAP by Message-ID/Subject + SHA-256."""
+        if not self._settings.IMAP_ENABLED:
+            return None
+        return await asyncio.to_thread(
+            self._find_attachment_sync,
+            message_id=message_id,
+            email_subject=email_subject,
+            file_sha256=file_sha256,
+        )
 
     async def test_connection(self) -> dict:
         """Verify IMAP credentials and connectivity without modifying messages."""

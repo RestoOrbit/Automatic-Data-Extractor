@@ -13,6 +13,7 @@ COPY app ./app
 COPY pyproject.toml .
 
 RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/storage/pdfs /app/logs \
     && chown -R appuser:appuser /app
 USER appuser
 

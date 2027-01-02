@@ -1,19 +1,31 @@
 """PDF upload extraction, batch import, and audit job query endpoints."""
 
-from datetime import date
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse
 
-from app.api.deps import get_auth_context, get_db_pool, get_pipeline, require_manager_or_above
+from app.api.deps import (
+    get_auth_context,
+    get_db_pool,
+    get_ingestor,
+    get_pipeline,
+    require_manager_or_above,
+)
 from app.core.config import Settings, get_settings
 from app.core.exceptions import NotFoundError
 from app.core.security import AuthContext
 from app.db.pool import DatabasePool
-from app.models.schemas import ExtractionJobListItem, JobResponse
+from app.models.schemas import (
+    ExtractionJobListItem,
+    JobResponse,
+    VerifyExtractionJobRequest,
+)
 from app.services.audit_logger import build_audit_record_from_db_row, format_audit_entry
+from app.services.email_ingestor import EmailIngestor
 from app.services.extraction_pipeline import ExtractionPipeline
 
 router = APIRouter(prefix="/extract", tags=["PDF Extraction"])
@@ -268,3 +280,273 @@ async def get_extraction_job(
         raise NotFoundError(f"Extraction job '{job_id}' not found")
 
     return {"success": True, "data": row}
+
+
+@router.get("/shifts/{daily_shift_id}/sources")
+async def get_shift_extraction_sources(
+    daily_shift_id: UUID,
+    auth: AuthContext = Depends(get_auth_context),
+    db_pool: DatabasePool = Depends(get_db_pool),
+    pipeline: ExtractionPipeline = Depends(get_pipeline),
+) -> dict:
+    """List extraction jobs (source reports + extracted breakdown) linked to a daily_shift."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT j.id, j.organization_id, j.store_id, j.source_type,
+                       j.filename, j.file_sha256, j.file_size_bytes, j.file_storage_path,
+                       j.report_type, j.report_date, j.shift_type, j.status,
+                       j.email_subject, j.email_sender, j.email_received_at,
+                       j.extracted_data, j.mapped_shift_payload, j.target_daily_shift_id,
+                       j.warnings, j.processing_ms, j.created_at,
+                       j.verified_by, j.verified_at, j.verification_note,
+                       u.first_name AS verifier_first_name,
+                       u.last_name AS verifier_last_name,
+                       u.email AS verifier_email
+                FROM extractor_jobs j
+                LEFT JOIN users u ON u.id = j.verified_by
+                WHERE j.target_daily_shift_id = %s
+                  AND j.status IN ('imported', 'extracted')
+                ORDER BY j.created_at DESC
+                """,
+                (str(daily_shift_id),),
+            )
+            rows = await cur.fetchall()
+
+    sources = []
+    for row in rows:
+        if (
+            auth.organization_id
+            and row.get("organization_id")
+            and str(row["organization_id"]) != str(auth.organization_id)
+        ):
+            continue
+        has_pdf = bool(pipeline.pdf_storage.resolve_pdf_path(row.get("file_storage_path")))
+        verifier_name = " ".join(
+            part for part in (row.get("verifier_first_name"), row.get("verifier_last_name")) if part
+        ).strip() or row.get("verifier_email")
+        sources.append(
+            {
+                "id": str(row["id"]),
+                "source_type": row["source_type"],
+                "filename": row["filename"],
+                "file_sha256": row["file_sha256"],
+                "file_size_bytes": row["file_size_bytes"],
+                "has_source_pdf": has_pdf,
+                "report_type": row["report_type"],
+                "report_date": row["report_date"].isoformat() if row.get("report_date") else None,
+                "shift_type": row.get("shift_type"),
+                "status": row["status"],
+                "email_subject": row.get("email_subject"),
+                "email_sender": row.get("email_sender"),
+                "email_received_at": row["email_received_at"],
+                "extracted_data": row.get("extracted_data") or {},
+                "mapped_shift_payload": row.get("mapped_shift_payload") or {},
+                "warnings": row.get("warnings") or [],
+                "processing_ms": row.get("processing_ms"),
+                "created_at": row["created_at"],
+                "verified_at": row.get("verified_at"),
+                "verified_by": str(row["verified_by"]) if row.get("verified_by") else None,
+                "verified_by_name": verifier_name,
+                "verification_note": row.get("verification_note"),
+            }
+        )
+
+    return {"success": True, "data": sources}
+
+
+@router.get("/jobs/{job_id}/source-pdf")
+async def stream_job_source_pdf(
+    job_id: UUID,
+    if_none_match: str | None = Header(default=None, alias="If-None-Match"),
+    auth: AuthContext = Depends(get_auth_context),
+    db_pool: DatabasePool = Depends(get_db_pool),
+    pipeline: ExtractionPipeline = Depends(get_pipeline),
+):
+    """Stream the archived original PDF file for a given extraction job."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT id, organization_id, filename, file_sha256, file_storage_path
+                FROM extractor_jobs
+                WHERE id = %s
+                LIMIT 1
+                """,
+                (str(job_id),),
+            )
+            row = await cur.fetchone()
+
+    if not row:
+        raise NotFoundError(f"Extraction job '{job_id}' not found")
+    if (
+        auth.organization_id
+        and row.get("organization_id")
+        and str(row["organization_id"]) != str(auth.organization_id)
+    ):
+        raise NotFoundError(f"Extraction job '{job_id}' not found")
+
+    pdf_path: Path | None = pipeline.pdf_storage.resolve_pdf_path(row.get("file_storage_path"))
+    if not pdf_path:
+        raise NotFoundError("Archived source PDF is not available for this extraction job")
+
+    etag = f'"{row["file_sha256"]}"'
+    if if_none_match and if_none_match.strip() == etag:
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
+
+    safe_filename = Path(row.get("filename") or "source-report.pdf").name.replace('"', "")
+    return FileResponse(
+        path=str(pdf_path),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_filename}"',
+            "ETag": etag,
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/jobs/{job_id}/verify")
+async def verify_extraction_job(
+    job_id: UUID,
+    payload: VerifyExtractionJobRequest,
+    auth: AuthContext = Depends(require_manager_or_above),
+    db_pool: DatabasePool = Depends(get_db_pool),
+) -> dict:
+    """Manually mark or unmark an extraction job as verified by a manager/admin."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT id, organization_id
+                FROM extractor_jobs
+                WHERE id = %s
+                LIMIT 1
+                """,
+                (str(job_id),),
+            )
+            existing = await cur.fetchone()
+            if not existing:
+                raise NotFoundError(f"Extraction job '{job_id}' not found")
+            if (
+                auth.organization_id
+                and existing.get("organization_id")
+                and str(existing["organization_id"]) != str(auth.organization_id)
+            ):
+                raise NotFoundError(f"Extraction job '{job_id}' not found")
+
+            verified_by = (
+                str(auth.subject)
+                if payload.verified and auth.auth_type == "jwt"
+                else None
+            )
+            verified_at = datetime.now(timezone.utc) if payload.verified else None
+            note = (payload.note.strip() if payload.note else None) if payload.verified else None
+
+            await cur.execute(
+                """
+                UPDATE extractor_jobs
+                SET verified_by = %s,
+                    verified_at = %s,
+                    verification_note = %s
+                WHERE id = %s
+                RETURNING id, verified_by, verified_at, verification_note
+                """,
+                (verified_by, verified_at, note, str(job_id)),
+            )
+            updated = await cur.fetchone()
+
+    return {"success": True, "data": updated}
+
+
+@router.post("/jobs/{job_id}/recover-pdf")
+async def recover_job_source_pdf(
+    job_id: UUID,
+    auth: AuthContext = Depends(require_manager_or_above),
+    db_pool: DatabasePool = Depends(get_db_pool),
+    pipeline: ExtractionPipeline = Depends(get_pipeline),
+    ingestor: EmailIngestor = Depends(get_ingestor),
+) -> dict:
+    """Recover and archive a missing PDF from IMAP for legacy jobs using Message-ID & SHA-256."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT id, organization_id, source_type, filename, file_sha256,
+                       file_storage_path, report_date, email_message_id, email_subject
+                FROM extractor_jobs
+                WHERE id = %s
+                LIMIT 1
+                """,
+                (str(job_id),),
+            )
+            row = await cur.fetchone()
+
+    if not row:
+        raise NotFoundError(f"Extraction job '{job_id}' not found")
+    if (
+        auth.organization_id
+        and row.get("organization_id")
+        and str(row["organization_id"]) != str(auth.organization_id)
+    ):
+        raise NotFoundError(f"Extraction job '{job_id}' not found")
+
+    if pipeline.pdf_storage.resolve_pdf_path(row.get("file_storage_path")):
+        return {
+            "success": True,
+            "data": {
+                "id": str(row["id"]),
+                "recovered": False,
+                "has_source_pdf": True,
+            },
+        }
+
+    if row.get("source_type") != "email":
+        raise NotFoundError("PDF recovery from email is only available for email-ingested jobs")
+
+    pdf_bytes = await ingestor.fetch_attachment_for_job(
+        message_id=row.get("email_message_id"),
+        email_subject=row.get("email_subject"),
+        file_sha256=row["file_sha256"],
+    )
+    if not pdf_bytes:
+        raise NotFoundError(
+            "Original PDF was not found in the configured IMAP mailbox folders"
+        )
+
+    storage_path = pipeline.pdf_storage.save_pdf(
+        pdf_bytes,
+        file_sha256=row["file_sha256"],
+        organization_id=row.get("organization_id"),
+        report_date=row.get("report_date"),
+    )
+    if not storage_path:
+        raise NotFoundError("Local PDF storage is disabled or file could not be archived")
+
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE extractor_jobs
+                SET file_storage_path = %s
+                WHERE id = %s
+                """,
+                (storage_path, str(job_id)),
+            )
+
+    return {
+        "success": True,
+        "data": {
+            "id": str(row["id"]),
+            "recovered": True,
+            "has_source_pdf": True,
+        },
+    }

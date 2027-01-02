@@ -21,6 +21,7 @@ from app.extractors.pdf_reader import ParsedPdfDocument, read_pdf_document
 from app.models.schemas import ExtractionResult, JobResponse, ShiftImportOutcome
 from app.services.audit_logger import ExtractionAuditLogger
 from app.services.email_ingestor import EmailIngestor
+from app.services.pdf_storage import LocalPdfStorage
 from app.services.shift_importer import ShiftImporter
 from app.utils.hashing import sha256_bytes
 from app.utils.parsers import resolve_identifier_by_priority
@@ -55,10 +56,35 @@ class ExtractionPipeline:
         self._generic_extractor = GenericRuleExtractor()
         self._shift_importer = ShiftImporter(db_pool, settings)
         self._audit_logger = ExtractionAuditLogger(settings)
+        self._pdf_storage = LocalPdfStorage(settings)
 
     @property
     def audit_log_path(self) -> str:
         return str(self._audit_logger.log_path)
+
+    @property
+    def pdf_storage(self) -> LocalPdfStorage:
+        return self._pdf_storage
+
+    def _archive_pdf_safely(
+        self,
+        pdf_bytes: bytes,
+        *,
+        file_sha256: str,
+        organization_id: UUID | str | None,
+        report_date: date | None,
+    ) -> str | None:
+        """Archive original PDF bytes to local disk without letting I/O errors block imports."""
+        try:
+            return self._pdf_storage.save_pdf(
+                pdf_bytes,
+                file_sha256=file_sha256,
+                organization_id=organization_id,
+                report_date=report_date,
+            )
+        except Exception as exc:
+            logger.warning("pdf_archive_failed", error=str(exc), sha256=file_sha256)
+            return None
 
     @property
     def registry(self) -> ReportExtractorRegistry:
@@ -150,6 +176,7 @@ class ExtractionPipeline:
         warnings: list[str],
         error_message: str | None,
         processing_ms: int,
+        file_storage_path: str | None = None,
         email_meta: dict[str, Any] | None = None,
     ) -> UUID | None:
         meta = email_meta or {}
@@ -161,14 +188,14 @@ class ExtractionPipeline:
                         INSERT INTO extractor_jobs (
                           organization_id, store_id, source_type,
                           email_message_id, email_uid, email_subject, email_sender, email_received_at,
-                          filename, file_sha256, file_size_bytes,
+                          filename, file_sha256, file_size_bytes, file_storage_path,
                           report_type, report_date, shift_type, status,
                           extracted_data, mapped_shift_payload, target_daily_shift_id,
                           warnings, error_message, processing_ms
                         ) VALUES (
                           %s, %s, %s,
                           %s, %s, %s, %s, %s,
-                          %s, %s, %s,
+                          %s, %s, %s, %s,
                           %s, %s, %s, %s,
                           %s::jsonb, %s::jsonb, %s,
                           %s::jsonb, %s, %s
@@ -187,6 +214,7 @@ class ExtractionPipeline:
                             filename,
                             file_sha256,
                             file_size_bytes,
+                            file_storage_path,
                             report_type,
                             report_date,
                             shift_type,
@@ -441,6 +469,12 @@ class ExtractionPipeline:
             err_msg = "Unrecognized PDF report format"
             failed_job_id: UUID | None = None
             if persist_job:
+                failed_storage_path = self._archive_pdf_safely(
+                    pdf_bytes,
+                    file_sha256=digest,
+                    organization_id=organization_id,
+                    report_date=None,
+                )
                 failed_job_id = await self._record_job(
                     organization_id=organization_id,
                     store_id=store_id_override,
@@ -448,6 +482,7 @@ class ExtractionPipeline:
                     filename=filename,
                     file_sha256=digest,
                     file_size_bytes=len(pdf_bytes),
+                    file_storage_path=failed_storage_path,
                     report_type="unknown",
                     report_date=None,
                     shift_type=shift_type_override,
@@ -592,6 +627,16 @@ class ExtractionPipeline:
 
         job_id: UUID | None = None
         if persist_job:
+            effective_org_id = organization_id
+            effective_report_date = (
+                shift_outcome.shift_date if shift_outcome else extraction.report_date
+            )
+            storage_path = self._archive_pdf_safely(
+                prepared.pdf_bytes,
+                file_sha256=prepared.digest,
+                organization_id=effective_org_id,
+                report_date=effective_report_date,
+            )
             job_id = await self._record_job(
                 organization_id=organization_id,
                 store_id=shift_outcome.store_id if shift_outcome else store_id_override,
@@ -599,8 +644,9 @@ class ExtractionPipeline:
                 filename=prepared.filename,
                 file_sha256=prepared.digest,
                 file_size_bytes=len(prepared.pdf_bytes),
+                file_storage_path=storage_path,
                 report_type=extraction.report_type,
-                report_date=shift_outcome.shift_date if shift_outcome else extraction.report_date,
+                report_date=effective_report_date,
                 shift_type=shift_outcome.shift_type if shift_outcome else extraction.mapped_shift.shift_type,
                 status=job_status,
                 extracted_data=extraction.extracted_data,

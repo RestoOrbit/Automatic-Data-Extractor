@@ -168,3 +168,10 @@ class ExtractionJobListItem(BaseModel):
     email_sender: str | None = None
     processing_ms: int | None = None
     created_at: datetime
+
+
+class VerifyExtractionJobRequest(BaseModel):
+    """Manual verification payload for marking an extraction job as reviewed/verified."""
+
+    verified: bool = True
+    note: str | None = Field(default=None, max_length=500)
