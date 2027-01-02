@@ -9,7 +9,10 @@ from app.core.config import Settings
 from app.core.logging import get_logger
 from app.db.pool import DatabasePool
 from app.extractors.kitchen_speed_extractor import compute_front_timer_for_window
-from app.extractors.sales_labor_extractor import compute_sales_labor_for_windows
+from app.extractors.sales_labor_extractor import (
+    compute_last_hour_sales,
+    compute_sales_labor_for_windows,
+)
 from app.models.schemas import ExtractionResult, ShiftImportOutcome
 from app.utils.parsers import (
     STORE_NAME_ALIASES,
@@ -118,6 +121,17 @@ def recompute_extraction_for_store_schedule(
         extraction.mapped_shift.net_sales = shift_totals["net_sales"]
         extraction.mapped_shift.labor_cost = shift_totals["labor_cost"]
         extraction.mapped_shift.labor_percent = shift_totals["labor_percent"]
+        if target_shift == "Shift 2":
+            last_hour_sales, last_hour_bucket = compute_last_hour_sales(
+                hourly_rows, ns_start, ns_end, ns_enabled
+            )
+            extraction.mapped_shift.last_hour_sales = last_hour_sales
+            shift_totals["last_hour_sales"] = last_hour_sales
+            shift_totals["last_hour_bucket"] = last_hour_bucket
+            extraction.extracted_data["applied_last_hour_bucket"] = last_hour_bucket
+        else:
+            extraction.mapped_shift.last_hour_sales = None
+            extraction.extracted_data.pop("applied_last_hour_bucket", None)
         extraction.extracted_data["applied_shift_window"] = combined_label
         extraction.extracted_data["applied_net_sales_window"] = ns_label
         extraction.extracted_data["applied_labor_cost_window"] = lc_label

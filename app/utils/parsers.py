@@ -377,8 +377,9 @@ def parse_metric_shift_window(
             if isinstance(metric_cfg, dict):
                 shift_cfg = metric_cfg.get(shift_field)
                 if isinstance(shift_cfg, dict):
-                    if shift_cfg.get("from") and shift_cfg.get("to"):
+                    if shift_cfg.get("from"):
                         raw_from = str(shift_cfg["from"]).strip()
+                    if shift_cfg.get("to"):
                         raw_to = str(shift_cfg["to"]).strip()
                     if is_enabled and not is_shift_1 and shift_cfg.get("enabled") is False:
                         is_enabled = False

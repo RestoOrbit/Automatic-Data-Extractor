@@ -166,6 +166,8 @@ def test_recompute_extraction_for_store_schedule_sales_and_kitchen():
         target_shift="Shift 2",
     )
     assert sales_ext.mapped_shift.net_sales == 1656.32
+    assert sales_ext.mapped_shift.last_hour_sales == 197.20
+    assert sales_ext.extracted_data["applied_last_hour_bucket"] == "8:00 PM"
     assert sales_ext.mapped_shift.labor_cost is None
     assert sales_ext.mapped_shift.labor_percent is None
     assert sales_ext.extracted_data["applied_net_sales_window"] == "5:00 PM – 9:00 PM"
@@ -232,6 +234,7 @@ def test_recompute_extraction_for_store_schedule_sales_and_kitchen():
         target_shift="Shift 2",
     )
     assert disabled_ext.mapped_shift.net_sales == 0.0
+    assert disabled_ext.mapped_shift.last_hour_sales == 0.0
     assert disabled_ext.mapped_shift.labor_cost is None
     assert disabled_ext.mapped_shift.labor_percent is None
     assert any("Net Sales is closed/disabled" in w for w in disabled_ext.warnings)
@@ -270,3 +273,85 @@ def test_resolve_shift_timing_from_store_schedule():
     }
     assert resolve_shift_timing(schedule, date(2026, 11, 24), "Shift 2") == "3:00 PM – 11:00 PM"
     assert resolve_shift_timing(None, date(2026, 11, 24), "Shift 2") == "4:00 PM – 12:00 AM"
+
+
+def test_recompute_last_hour_sales_matches_net_sales_shift2_end_time():
+    # Friday 2027-01-01: Net Sales Shift 2 ends at 10:00 PM -> must fetch 9:00 PM ($150.89)
+    schedule = {
+        "friday": {
+            "isOpen": True,
+            "shift1": {"enabled": True, "from": "10:30 AM", "to": "4:00 PM"},
+            "shift2": {"enabled": True, "from": "4:00 PM", "to": "10:00 PM"},
+            "netSales": {
+                "shift1": {"enabled": True, "from": "10:00 AM", "to": "4:00 PM"},
+                "shift2": {"enabled": True, "from": "4:00 PM", "to": "10:00 PM"},
+            },
+        }
+    }
+    hourly_rows = [
+        {"hour": "4:00 PM", "net_sales": 351.10, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 25, "orders": 25},
+        {"hour": "5:00 PM", "net_sales": 587.95, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 37, "orders": 37},
+        {"hour": "6:00 PM", "net_sales": 670.60, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 44, "orders": 44},
+        {"hour": "7:00 PM", "net_sales": 642.93, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 42, "orders": 42},
+        {"hour": "8:00 PM", "net_sales": 616.45, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 38, "orders": 38},
+        {"hour": "9:00 PM", "net_sales": 150.89, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 12, "orders": 12},
+        {"hour": "10:00 PM", "net_sales": 0.00, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 0, "orders": 0},
+        {"hour": "11:00 PM", "net_sales": 0.00, "labor_cost": 0.0, "labor_hours": 0.0, "guests": 0, "orders": 0},
+    ]
+
+    ext_s2 = ExtractionResult(
+        report_type="sales_and_labor_by_hour",
+        report_title="Sales and Labor Report by Hour",
+        confidence=0.98,
+        extracted_data={"hourly_rows": hourly_rows},
+    )
+    recompute_extraction_for_store_schedule(
+        ext_s2,
+        store_code="10912",
+        shift_schedule=schedule,
+        target_date=date(2027, 1, 1),
+        target_shift="Shift 2",
+    )
+    assert ext_s2.mapped_shift.last_hour_sales == 150.89
+    assert ext_s2.extracted_data["applied_last_hour_bucket"] == "9:00 PM"
+    assert ext_s2.mapped_shift.net_sales == 3019.92
+
+    # When end time is 9:30 PM, last hour bucket must be 9:00 PM ($150.89)
+    schedule["friday"]["netSales"]["shift2"]["to"] = "9:30 PM"
+    recompute_extraction_for_store_schedule(
+        ext_s2,
+        store_code="10912",
+        shift_schedule=schedule,
+        target_date=date(2027, 1, 1),
+        target_shift="Shift 2",
+    )
+    assert ext_s2.mapped_shift.last_hour_sales == 150.89
+    assert ext_s2.extracted_data["applied_last_hour_bucket"] == "9:00 PM"
+
+    # When end time is 9:00 PM, last hour must be 8:00 PM ($616.45)
+    schedule["friday"]["netSales"]["shift2"]["to"] = "9:00 PM"
+    recompute_extraction_for_store_schedule(
+        ext_s2,
+        store_code="10912",
+        shift_schedule=schedule,
+        target_date=date(2027, 1, 1),
+        target_shift="Shift 2",
+    )
+    assert ext_s2.mapped_shift.last_hour_sales == 616.45
+    assert ext_s2.extracted_data["applied_last_hour_bucket"] == "8:00 PM"
+
+    # Shift 1 must leave last_hour_sales as None
+    ext_s1 = ExtractionResult(
+        report_type="sales_and_labor_by_hour",
+        report_title="Sales and Labor Report by Hour",
+        confidence=0.98,
+        extracted_data={"hourly_rows": hourly_rows},
+    )
+    recompute_extraction_for_store_schedule(
+        ext_s1,
+        store_code="10912",
+        shift_schedule=schedule,
+        target_date=date(2027, 1, 1),
+        target_shift="Shift 1",
+    )
+    assert ext_s1.mapped_shift.last_hour_sales is None

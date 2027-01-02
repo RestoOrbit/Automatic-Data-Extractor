@@ -17,6 +17,7 @@ from app.utils.parsers import (
     parse_metric_shift_window,
     parse_percent,
     parse_report_date,
+    parse_time_to_minutes,
 )
 
 # Matches rows like:
@@ -79,6 +80,45 @@ def compute_sales_labor_for_window(
         "hours_included": [r.get("hour") for r in matched_rows],
     }
     return shift_totals, matched_rows
+
+
+def compute_last_hour_sales(
+    hourly_rows: list[dict[str, Any]],
+    ns_start: int,
+    ns_end: int,
+    ns_enabled: bool = True,
+) -> tuple[float, str | None]:
+    """Return (last_hour_sales, matched_hour_label) for the final hour ending at ns_end.
+
+    Example: if Net Sales Shift 2 ends at 10:00 PM (ns_end = 1320), the target hour bucket
+    is 9:00 PM ([1260, 1320)). Returns (0.0, None) when disabled or no matching row exists.
+    """
+    if not ns_enabled or not hourly_rows or ns_end <= ns_start:
+        return 0.0, None
+
+    target_hour_start = ((ns_end - 1) // 60) * 60
+    if target_hour_start < ns_start:
+        target_hour_start = ns_start
+
+    matched_total = 0.0
+    matched_label: str | None = None
+
+    for row in hourly_rows:
+        hour_label = str(row.get("hour") or "").strip()
+        h_min = parse_time_to_minutes(hour_label)
+        if h_min is None:
+            continue
+
+        effective_min = h_min
+        if ns_end > 1440 and h_min < ns_start:
+            effective_min = h_min + 1440
+
+        if target_hour_start <= effective_min < ns_end and ns_start <= effective_min:
+            matched_total += float(row.get("net_sales") or 0.0)
+            if matched_label is None:
+                matched_label = hour_label
+
+    return round(matched_total, 2), matched_label
 
 
 def compute_sales_labor_for_windows(
@@ -317,11 +357,20 @@ class SalesAndLaborExtractor(BaseReportExtractor):
             net_sales = shift_totals["net_sales"]
             labor_cost = shift_totals["labor_cost"]
             labor_percent = shift_totals["labor_percent"]
+            if effective_shift == "Shift 2":
+                last_hour_sales, last_hour_bucket = compute_last_hour_sales(
+                    hourly_rows, ns_start, ns_end, ns_enabled
+                )
+                shift_totals["last_hour_sales"] = last_hour_sales
+                shift_totals["last_hour_bucket"] = last_hour_bucket
+            else:
+                last_hour_sales = None
         else:
             shift_totals = None
             net_sales = totals.get("net_sales")
             labor_cost = totals.get("labor_cost") if lc_enabled else None
             labor_percent = totals.get("labor_percent") if lc_enabled else None
+            last_hour_sales = None
             warnings.append(
                 "Could not extract hourly rows from Sales and Labor report; falling back to report Total"
             )
@@ -363,6 +412,7 @@ class SalesAndLaborExtractor(BaseReportExtractor):
                 net_sales=net_sales,
                 labor_cost=labor_cost,
                 labor_percent=labor_percent,
+                last_hour_sales=last_hour_sales,
             ),
             warnings=warnings,
         )

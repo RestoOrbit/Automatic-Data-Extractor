@@ -130,6 +130,11 @@ def _extract_metric_lines(
         )
         if net_sales is not None:
             lines.append(("Net Sales", net_sales))
+        last_hour_sales = _format_currency(mapped_shift.get("last_hour_sales"))
+        if last_hour_sales is not None:
+            bucket = extracted_data.get("applied_last_hour_bucket") or shift_totals.get("last_hour_bucket")
+            lh_display = f"{last_hour_sales}  [hour: {bucket}]" if bucket else last_hour_sales
+            lines.append(("Last Hour Sales", lh_display))
         if labor_cost is not None:
             lines.append(("Labor Cost", labor_cost))
         if labor_pct is not None:
